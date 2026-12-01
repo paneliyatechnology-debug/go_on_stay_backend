@@ -3,6 +3,7 @@ from datetime import timedelta
 from rest_framework import generics, permissions, status, serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework.throttling import ScopedRateThrottle
 from django.db.models import Q, Min, Max, Avg, Count, F
 from .models import (
     Hotel, HotelImage, Amenity, HotelVerificationDocument, HotelStaff,
@@ -14,10 +15,21 @@ from .serializers import (
     HotelVerificationDocumentSerializer, HotelStaffSerializer,
     DeletedHotelArchiveListSerializer, DeletedHotelArchiveDetailSerializer
 )
+from core.url_helpers import (
+    RESOURCE_HOTEL_DOCUMENT,
+    RESOURCE_HOTEL_IMAGE,
+    build_resource_url,
+    is_safe_public_url,
+)
 from staff.permissions import is_platform_admin, IsAdminUserRole, check_staff_permission
 from staff.models import Department
 from rooms.utils import get_available_room_count
-from util.validators import parse_flexible_date
+from util.validators import (
+    parse_flexible_date,
+    validate_upload_image,
+    validate_upload_document,
+    validate_safe_external_url,
+)
 
 class IsOwnerOrAdminOrReadOnly(permissions.BasePermission):
     def has_object_permission(self, request, view, obj):
@@ -1170,7 +1182,7 @@ class HotelDetailView(generics.RetrieveUpdateDestroyAPIView):
             "images": [
                 {
                     "id": img.id,
-                    "image_url": img.get_image_display(),
+                    "image_url": img.image_url if (img.image_url and is_safe_public_url(img.image_url)) else (build_resource_url(RESOURCE_HOTEL_IMAGE, img.id) if img.image else ''),
                     "caption": img.caption,
                     "is_primary": img.is_primary
                 }
@@ -1181,7 +1193,7 @@ class HotelDetailView(generics.RetrieveUpdateDestroyAPIView):
                     "id": doc.id,
                     "document_type": doc.document_type,
                     "status": doc.status,
-                    "document_url": doc.document_url or (f"/api/hotels/{doc.hotel_id}/documents/{doc.id}/download/" if doc.document_file else ''),
+                    "document_url": (doc.document_url if (doc.document_url and is_safe_public_url(doc.document_url)) else '') or (build_resource_url(RESOURCE_HOTEL_DOCUMENT, doc.id) if doc.document_file else ''),
                 }
                 for doc in hotel.verification_documents.all()
             ],
@@ -1343,7 +1355,10 @@ class OwnerDashboardView(APIView):
         hotels_summary = []
         for h in owner_hotels.order_by('-created_at'):
             primary_img = h.images.filter(is_primary=True).first() or h.images.first()
-            img_url = primary_img.get_image_display() if primary_img else None
+            if primary_img:
+                img_url = primary_img.image_url if (primary_img.image_url and is_safe_public_url(primary_img.image_url)) else (build_resource_url(RESOURCE_HOTEL_IMAGE, primary_img.id) if primary_img.image else None)
+            else:
+                img_url = None
             hotels_summary.append({
                 "id": h.id,
                 "name": h.name,
@@ -1513,6 +1528,8 @@ class AdminHotelApprovalView(APIView):
 
 class HotelDocumentUploadView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'upload'
 
     def post(self, request, pk):
         try:
@@ -1523,9 +1540,14 @@ class HotelDocumentUploadView(APIView):
             doc_type = request.data.get('document_type', HotelVerificationDocument.DOC_BUSINESS_REG)
             doc_url = request.data.get('document_url')
             doc_file = request.FILES.get('document_file')
+
+            if not doc_file and not doc_url:
+                return Response({"error": "Please provide a document file or document URL."}, status=status.HTTP_400_BAD_REQUEST)
+
             if doc_file:
-                from util.validators import validate_upload_document
-                validate_upload_document(doc_file)
+                doc_file = validate_upload_document(doc_file)
+            if doc_url:
+                doc_url = validate_safe_external_url(str(doc_url), allow_relative_resource=False)
 
             doc = HotelVerificationDocument.objects.create(
                 hotel=hotel,
@@ -1534,7 +1556,7 @@ class HotelDocumentUploadView(APIView):
                 document_file=doc_file,
                 status=HotelVerificationDocument.STATUS_PENDING
             )
-            return Response(HotelVerificationDocumentSerializer(doc).data, status=status.HTTP_201_CREATED)
+            return Response(HotelVerificationDocumentSerializer(doc, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
         except Hotel.DoesNotExist:
             return Response({"error": "Hotel not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -1548,6 +1570,8 @@ class AmenityListView(generics.ListCreateAPIView):
 
 class HotelImageUploadView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'upload'
 
     def post(self, request, pk):
         try:
@@ -1572,6 +1596,11 @@ class HotelImageUploadView(APIView):
             if not image and not image_url:
                 return Response({"error": "Please provide an image file or image URL."}, status=status.HTTP_400_BAD_REQUEST)
 
+            if image:
+                image = validate_upload_image(image)
+            if image_url:
+                image_url = validate_safe_external_url(str(image_url), allow_relative_resource=False)
+
             if is_primary:
                 hotel.images.filter(is_primary=True).update(is_primary=False)
 
@@ -1582,7 +1611,7 @@ class HotelImageUploadView(APIView):
                 caption=caption,
                 is_primary=is_primary
             )
-            return Response(HotelImageSerializer(hotel_image).data, status=status.HTTP_201_CREATED)
+            return Response(HotelImageSerializer(hotel_image, context={'request': request}).data, status=status.HTTP_201_CREATED)
         except Hotel.DoesNotExist:
             return Response({"error": "Hotel not found."}, status=status.HTTP_404_NOT_FOUND)
 

@@ -35,6 +35,11 @@
       "key": "booking_id",
       "value": "",
       "type": "string"
+    },
+    {
+      "key": "task_id",
+      "value": "1",
+      "type": "string"
     }
   ],
   "item": [
@@ -823,6 +828,370 @@
               ]
             },
             "description": "Verifies Razorpay payment signature and upgrades the host account tier upon successful online payment."
+          }
+        }
+      ]
+    },
+    {
+      "name": "07. Task Management (Owner Portal)",
+      "item": [
+        {
+          "name": "1. Get Task Dashboard Statistics",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/tasks/stats/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                "stats",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "hotel",
+                  "value": "{{hotel_id}}",
+                  "description": "Optional hotel filter",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Returns database-aggregated task counts (total_tasks, pending_tasks, in_progress_tasks, completed_tasks, verified_tasks, overdue_tasks) strictly for the authenticated Hotel Owner."
+          }
+        },
+        {
+          "name": "2. List Owner Tasks (Paginated & Filtered)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/tasks/?page=1&page_size=10",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "10"
+                },
+                {
+                  "key": "hotel",
+                  "value": "{{hotel_id}}",
+                  "disabled": true
+                },
+                {
+                  "key": "status",
+                  "value": "PENDING",
+                  "disabled": true
+                },
+                {
+                  "key": "priority",
+                  "value": "HIGH",
+                  "disabled": true
+                },
+                {
+                  "key": "category",
+                  "value": "HOUSEKEEPING",
+                  "disabled": true
+                },
+                {
+                  "key": "search",
+                  "value": "Suite",
+                  "disabled": true
+                },
+                {
+                  "key": "overdue",
+                  "value": "true",
+                  "disabled": true
+                },
+                {
+                  "key": "ordering",
+                  "value": "-created_at",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Lists authenticated Hotel Owner's tasks with server-side pagination (count, next, previous, results) and optional hotel, status, priority, category, search, overdue, and ordering filters."
+          }
+        },
+        {
+          "name": "3. Create Task (Stage 1)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) {",
+                  "    var jsonData = pm.response.json();",
+                  "    if (jsonData && jsonData.id) {",
+                  "        pm.collectionVariables.set('task_id', String(jsonData.id));",
+                  "        pm.environment.set('task_id', String(jsonData.id));",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hotel\": {{hotel_id}},\n  \"title\": \"Inspect VIP Suite 201\",\n  \"description\": \"Check AC cooling, bathroom sanitization, and mini-bar restock.\",\n  \"category\": \"HOUSEKEEPING\",\n  \"priority\": \"HIGH\",\n  \"due_date\": \"2026-12-20\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/tasks/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                ""
+              ]
+            },
+            "description": "Stage 1: Hotel Owner creates a new task (always initialized with status=PENDING and owner derived from authenticated user). Automatically saves created task_id to variables."
+          }
+        },
+        {
+          "name": "4. Get Task Details",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/tasks/{{task_id}}/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                "{{task_id}}",
+                ""
+              ]
+            },
+            "description": "Retrieves full details and workflow timestamps of an owned task."
+          }
+        },
+        {
+          "name": "5. Update Task (PATCH)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Inspect VIP Suite 201 & Balcony\",\n  \"priority\": \"URGENT\",\n  \"category\": \"INSPECTION\",\n  \"due_date\": \"2026-12-22\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/tasks/{{task_id}}/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                "{{task_id}}",
+                ""
+              ]
+            },
+            "description": "Updates owned task fields (validated against hotel ownership and workflow state; verified tasks are locked)."
+          }
+        },
+        {
+          "name": "6. Start Task (Stage 2: PENDING -> IN_PROGRESS)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/tasks/{{task_id}}/start/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                "{{task_id}}",
+                "start",
+                ""
+              ]
+            },
+            "description": "Stage 2A: Starts a PENDING task, moves status to IN_PROGRESS, and records start_date."
+          }
+        },
+        {
+          "name": "7. Complete Task (Stage 2: IN_PROGRESS -> COMPLETED)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/tasks/{{task_id}}/complete/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                "{{task_id}}",
+                "complete",
+                ""
+              ]
+            },
+            "description": "Stage 2B: Marks an IN_PROGRESS task as COMPLETED and records completed_at."
+          }
+        },
+        {
+          "name": "8. Verify Task (Stage 3: COMPLETED -> VERIFIED)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/tasks/{{task_id}}/verify/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                "{{task_id}}",
+                "verify",
+                ""
+              ]
+            },
+            "description": "Stage 3A: Final verification by the Hotel Owner. Moves COMPLETED -> VERIFIED and records verified_at."
+          }
+        },
+        {
+          "name": "9. Reject Task Verification (Stage 3: COMPLETED -> IN_PROGRESS)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"Balcony glass still needs polishing before sign-off.\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/tasks/{{task_id}}/reject/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                "{{task_id}}",
+                "reject",
+                ""
+              ]
+            },
+            "description": "Stage 3B: Rejects verification on a COMPLETED task and returns it to IN_PROGRESS with optional rejection reason."
+          }
+        },
+        {
+          "name": "10. Delete Task",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{host_token}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/tasks/{{task_id}}/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "tasks",
+                "{{task_id}}",
+                ""
+              ]
+            },
+            "description": "Deletes an owned task (returns 204 No Content)."
           }
         }
       ]

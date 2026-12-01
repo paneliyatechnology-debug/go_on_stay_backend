@@ -35,7 +35,7 @@ Is collection mein GoOnStay platform ki **sabhi APIs** organized, numbered folde
 | **09** | `Wishlist` | Add / remove / view favorite hotels |
 | **10** | `Coupons & Offers` | Coupon validation & discount calculations |
 | **11** | `Notifications` | Customer in-app alerts & read status |
-| **12** | **`Hotel Host Operations (Hotel Owners)`** | **Host Registration, Profile, Hotel Listings, Room Setup, Guest Check-In/Out** |
+| **12** | **`Hotel Host Operations (Hotel Owners)`** | **Host Registration, Profile, Hotel Listings, Room Setup, Guest Check-In/Out, Subscription Plans & Task Management (`/api/tasks/`)** |
 | **13** | **`Staff Management System (GoOnStay Centralized)`** | **Complete Staff System (All 5 Departments, RBAC, 7-Day Holding Rule, & 26 endpoints)** |
 | **14** | `Super Admin Control Panel` | Admin dashboard, users list, system config, refunds management |
 | **15** | `Indian Rule-Based Validation Tests` | Negative test suite (invalid phone, invalid dates, unauthorized access) |

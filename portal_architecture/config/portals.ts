@@ -239,11 +239,12 @@ export const PORTAL_HOTEL_OWNER: PortalDefinition = {
     { id: 'host_settlements', title: 'Earnings & Settlements', path: '/host/settlements', icon: 'wallet' },
     { id: 'host_payout_account', title: 'Payout Bank Account', path: '/host/payout-account', icon: 'landmark' },
     { id: 'host_reviews', title: 'Guest Reviews', path: '/host/reviews', icon: 'star' },
+    { id: 'host_tasks', title: 'Task Management', path: '/host/tasks', icon: 'check-square' },
   ],
   permittedRoutes: [
     '/host/dashboard', '/host/hotels', '/host/hotels/:id', '/host/rooms',
     '/host/calendar', '/host/bookings', '/host/settlements',
-    '/host/payout-account', '/host/reviews'
+    '/host/payout-account', '/host/reviews', '/host/tasks'
   ],
   permittedActions: ['MANAGE_OWN_HOTELS', 'MANAGE_ROOMS', 'CHECKIN_CHECKOUT', 'VIEW_EARNINGS']
 };

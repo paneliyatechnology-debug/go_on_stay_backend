@@ -1,388 +1,312 @@
+"""
+Opaque Media & Private Document Serving Views.
+
+Enforces:
+- Authentication (`401 Unauthorized` for unauthenticated requests to private resources).
+- Role, ownership, hotel, booking, and department authorization (`403 Forbidden` for unauthorized requests).
+- Path traversal protection strictly confined within MEDIA_ROOT.
+- Public/private media separation: approved hotel/room photos remain accessible publicly without
+  exposing internal storage directories, original private filenames, or internal hosts/ports.
+- Zero open proxy capability (never resolves arbitrary paths, filenames, keys, or URLs from client input).
+"""
+
 import os
-import mimetypes
-import logging
 from django.conf import settings
-from django.http import FileResponse, Http404
-from django.contrib.auth import get_user_model
+from django.http import FileResponse, Http404, HttpResponse, HttpResponseForbidden
+from django.shortcuts import redirect
+from django.utils._os import safe_join
+from django.views.static import serve as django_static_serve
+from rest_framework import permissions, status
+from rest_framework.exceptions import NotAuthenticated, PermissionDenied, NotFound
 from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework import status, permissions
-from staff.permissions import is_platform_admin, check_staff_permission
 
-logger = logging.getLogger('core.media_views')
+from core.authentication import FlexibleJWTAuthentication
+from core.url_helpers import (
+    RESOURCE_BOOKING_INVOICE,
+    RESOURCE_HOTEL_DOCUMENT,
+    RESOURCE_HOTEL_IMAGE,
+    RESOURCE_ROOM_IMAGE,
+    RESOURCE_TICKET_ATTACHMENT,
+    RESOURCE_TICKET_MESSAGE_ATTACHMENT,
+    RESOURCE_USER_AVATAR,
+    decode_opaque_resource_id,
+    is_safe_public_url,
+)
+from staff.models import Department
+from staff.permissions import check_staff_permission, is_platform_admin
 
-User = get_user_model()
+
+SAFE_CONTENT_TYPES = {
+    '.jpg': ('image/jpeg', 'inline'),
+    '.jpeg': ('image/jpeg', 'inline'),
+    '.png': ('image/png', 'inline'),
+    '.webp': ('image/webp', 'inline'),
+    '.gif': ('image/gif', 'inline'),
+    '.pdf': ('application/pdf', 'inline'),
+}
+
+PRIVATE_MEDIA_PREFIXES = (
+    'hotels/documents/',
+    'users/avatars/',
+    'support_tickets/',
+)
 
 
-def get_safe_content_type(file_path):
-    mime_type, _ = mimetypes.guess_type(file_path)
-    return mime_type or 'application/octet-stream'
+def _is_verification_staff(user) -> bool:
+    if not (user and user.is_authenticated):
+        return False
+    if str(getattr(user, 'role', '')).upper() != 'STAFF':
+        return False
+    profile = getattr(user, 'staff_profile', None)
+    if not (profile and profile.is_active_account):
+        return False
+    dept_code = profile.department.code if profile.department else ''
+    if Department.normalize_code(dept_code) == Department.CODE_HOTEL_VERIFICATION:
+        return True
+    return bool(
+        check_staff_permission(user, 'VERIFY_HOTEL') or
+        check_staff_permission(user, 'REVIEW_DOCUMENTS') or
+        check_staff_permission(user, 'VIEW_HOTELS')
+    )
 
 
-class SecureMediaView(APIView):
+def _is_support_staff(user) -> bool:
+    if not (user and user.is_authenticated):
+        return False
+    if str(getattr(user, 'role', '')).upper() != 'STAFF':
+        return False
+    profile = getattr(user, 'staff_profile', None)
+    if not (profile and profile.is_active_account):
+        return False
+    dept_code = profile.department.code if profile.department else ''
+    if Department.normalize_code(dept_code) == Department.CODE_CUSTOMER_SUPPORT:
+        return True
+    return bool(
+        check_staff_permission(user, 'VIEW_TICKETS') or
+        check_staff_permission(user, 'MANAGE_SUPPORT') or
+        check_staff_permission(user, 'RESPOND_TICKET')
+    )
+
+
+def _serve_field_file(field_file, fallback_basename: str, is_public: bool = False):
+    if not field_file:
+        raise NotFound("Requested media resource was not found.")
+
+    raw_name = str(field_file).strip()
+    if raw_name.lower().startswith(('http://', 'https://')):
+        if is_safe_public_url(raw_name):
+            return redirect(raw_name)
+        raise NotFound("Requested media resource was not found.")
+
+    # Resolve stored relative file name strictly inside MEDIA_ROOT
+    rel_path = getattr(field_file, 'name', '') or raw_name
+    rel_path = rel_path.lstrip('/')
+    if rel_path.startswith('media/'):
+        rel_path = rel_path[len('media/'):]
+
+    media_root = os.path.realpath(settings.MEDIA_ROOT)
+    try:
+        abs_path = safe_join(media_root, rel_path)
+    except Exception:
+        raise NotFound("Requested media resource was not found.")
+
+    abs_real = os.path.realpath(abs_path)
+    if not (abs_real == media_root or abs_real.startswith(media_root + os.sep)):
+        raise NotFound("Requested media resource was not found.")
+
+    if not os.path.isfile(abs_real):
+        raise NotFound("Media file is no longer available on storage.")
+
+    ext = os.path.splitext(abs_real)[1].lower()
+    content_type, disp_mode = SAFE_CONTENT_TYPES.get(ext, ('application/octet-stream', 'attachment'))
+    safe_filename = f"{fallback_basename}{ext or '.bin'}"
+
+    response = FileResponse(open(abs_real, 'rb'), content_type=content_type)
+    response['Content-Disposition'] = f'{disp_mode}; filename="{safe_filename}"'
+    response['X-Content-Type-Options'] = 'nosniff'
+    if is_public:
+        response['Cache-Control'] = 'public, max-age=604800'
+    else:
+        response['Cache-Control'] = 'private, no-store, max-age=0'
+        response['Pragma'] = 'no-cache'
+    return response
+
+
+class OpaqueResourceDownloadView(APIView):
     """
-    Centralized, Authenticated Media Router for all files under /media/.
-    
-    Security Controls:
-    1. Public Content (hotels/images/, rooms/images/):
-       - Freely accessible for property and room browsing.
-       - Disallows directory traversal (..).
-       - Enforces X-Content-Type-Options: nosniff.
-    
-    2. Private Content (users/avatars/, hotels/documents/, support_tickets/):
-       - Requires authentication (HTTP 401 for unauthenticated access).
-       - Requires strict authorization (HTTP 403 for unauthorized tenants).
-       - Serves files with safe Content-Type and security headers.
-       - Preserves access to all existing database records and legacy media links.
+    GET /api/resources/<resource_id>/
+    Serves authorized private files and public hotel/room photos via opaque UUID identifiers.
+    Never exposes raw storage paths, backend ports, or original private filenames.
     """
+    authentication_classes = [FlexibleJWTAuthentication]
     permission_classes = [permissions.AllowAny]
 
-    def get(self, request, file_path):
-        return self._serve_media(request, file_path)
-
-    def head(self, request, file_path):
-        return self._serve_media(request, file_path)
-
-    def _serve_media(self, request, file_path):
-        clean_path = str(file_path or '').replace('\\', '/').strip()
-        while clean_path.startswith('/'):
-            clean_path = clean_path[1:]
-
-        # Reject path traversal attempts
-        parts = clean_path.split('/')
-        if '..' in parts or any(p.strip() == '' for p in parts if p != parts[-1]):
-            return Response(
-                {"error": "Invalid file path."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        media_root = os.path.abspath(str(settings.MEDIA_ROOT))
-        full_path = os.path.abspath(os.path.join(media_root, clean_path))
-
-        # Enforce that path resides strictly inside MEDIA_ROOT
-        try:
-            if not full_path.startswith(media_root):
-                return Response(
-                    {"error": "Access denied."},
-                    status=status.HTTP_400_BAD_REQUEST
+    def get(self, request, resource_id):
+        # Reject open-proxy parameters explicitly
+        for forbidden_param in ('url', 'path', 'file', 'key', 'src', 'target'):
+            if forbidden_param in request.query_params:
+                return HttpResponse(
+                    '{"error": "Arbitrary file path parameters are not permitted."}',
+                    content_type='application/json',
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-        except Exception:
-            return Response({"error": "Invalid storage path."}, status=status.HTTP_400_BAD_REQUEST)
 
-        if not os.path.isfile(full_path):
-            return Response(
-                {"error": "Media file not found."},
-                status=status.HTTP_404_NOT_FOUND
-            )
+        decoded = decode_opaque_resource_id(resource_id)
+        if not decoded:
+            if not (request.user and request.user.is_authenticated):
+                raise NotAuthenticated("Authentication credentials were not provided or resource is invalid.")
+            raise NotFound("Requested resource was not found.")
 
-        # -------------------------------------------------------------
-        # 1. PUBLIC MEDIA: Hotel and Room Photos
-        # -------------------------------------------------------------
-        if clean_path.startswith(('hotels/images/', 'rooms/images/')):
-            response = FileResponse(open(full_path, 'rb'), content_type=get_safe_content_type(full_path))
-            response['X-Content-Type-Options'] = 'nosniff'
-            response['Cache-Control'] = 'public, max-age=86400'
-            return response
-
-        # -------------------------------------------------------------
-        # 2. PRIVATE MEDIA: Check Authentication First (401)
-        # -------------------------------------------------------------
+        res_type, obj_id = decoded
         user = request.user
+
+        # ------------------------------------------------------------------
+        # PUBLIC / SEMI-PUBLIC HOTEL & ROOM IMAGES
+        # ------------------------------------------------------------------
+        if res_type == RESOURCE_HOTEL_IMAGE:
+            from hotels.models import HotelImage
+            img = HotelImage.objects.select_related('hotel', 'hotel__owner').filter(id=obj_id).first()
+            if not img or img.hotel.is_deleted:
+                raise NotFound("Hotel image not found.")
+            is_public_hotel = (
+                (img.hotel.is_approved or img.hotel.status == 'APPROVED')
+                and img.hotel.owner
+                and not img.hotel.owner.is_blocked
+                and img.hotel.owner.is_active
+            )
+            if not is_public_hotel:
+                if not (user and user.is_authenticated):
+                    raise NotAuthenticated("Authentication required for non-public property image.")
+                if not (is_platform_admin(user) or img.hotel.owner_id == user.id or _is_verification_staff(user)):
+                    raise PermissionDenied("You do not have permission to view this property image.")
+            return _serve_field_file(img.image, "hotel_photo", is_public=is_public_hotel)
+
+        if res_type == RESOURCE_ROOM_IMAGE:
+            from rooms.models import RoomImage
+            img = RoomImage.objects.select_related('room__hotel', 'room__hotel__owner').filter(id=obj_id).first()
+            if not img or img.room.hotel.is_deleted:
+                raise NotFound("Room image not found.")
+            hotel = img.room.hotel
+            is_public_hotel = (
+                (hotel.is_approved or hotel.status == 'APPROVED')
+                and hotel.owner
+                and not hotel.owner.is_blocked
+                and hotel.owner.is_active
+            )
+            if not is_public_hotel:
+                if not (user and user.is_authenticated):
+                    raise NotAuthenticated("Authentication required for non-public room image.")
+                if not (is_platform_admin(user) or hotel.owner_id == user.id or _is_verification_staff(user)):
+                    raise PermissionDenied("You do not have permission to view this room image.")
+            return _serve_field_file(img.image, "room_photo", is_public=is_public_hotel)
+
+        # ------------------------------------------------------------------
+        # PRIVATE MEDIA (STRICT 401 AUTHENTICATION + 403 AUTHORIZATION)
+        # ------------------------------------------------------------------
         if not (user and user.is_authenticated):
-            return Response(
-                {
-                    "success": False,
-                    "error": {
-                        "code": "AUTHENTICATION_REQUIRED",
-                        "message": "Authentication credentials are required to access this private media resource."
-                    },
-                    "detail": "Authentication credentials were not provided."
-                },
-                status=status.HTTP_401_UNAUTHORIZED
-            )
+            raise NotAuthenticated("Authentication credentials were not provided.")
 
-        role = str(getattr(user, 'role', '')).upper()
-        admin_access = is_platform_admin(user)
-
-        # -------------------------------------------------------------
-        # 2A. PRIVATE USER AVATARS (users/avatars/)
-        # -------------------------------------------------------------
-        if clean_path.startswith('users/avatars/'):
-            filename = os.path.basename(clean_path)
-            # Find the user matching this avatar
-            avatar_owner = User.objects.filter(avatar=clean_path).first()
-            if not avatar_owner:
-                avatar_owner = User.objects.filter(avatar__endswith=filename).first()
-
-            # Authorized users: avatar owner, platform admin, staff, or hotel owner with booking/staff
-            is_owner = bool(avatar_owner and avatar_owner.id == user.id)
-            is_staff_user = bool(admin_access or role in ['ADMIN', 'SUPER_ADMIN', 'STAFF'] or user.is_staff)
-            
-            # Hotel owner check: can view avatars of their guests or employees
-            is_authorized_host = False
-            if not (is_owner or is_staff_user) and avatar_owner and role in ['HOTEL_OWNER', 'HOST', 'OWNER']:
-                from bookings.models import Booking
-                from hotels.models import HotelStaff
-                is_authorized_host = (
-                    Booking.objects.filter(hotel__owner=user, customer=avatar_owner).exists() or
-                    HotelStaff.objects.filter(hotel__owner=user, user=avatar_owner).exists()
-                )
-
-            if not (is_owner or is_staff_user or is_authorized_host):
-                return Response(
-                    {
-                        "success": False,
-                        "error": {
-                            "code": "PERMISSION_DENIED",
-                            "message": "You do not have permission to access another user's private profile avatar."
-                        },
-                        "detail": "You do not have permission to view this avatar."
-                    },
-                    status=status.HTTP_403_FORBIDDEN
-                )
-
-            response = FileResponse(open(full_path, 'rb'), content_type=get_safe_content_type(full_path))
-            response['X-Content-Type-Options'] = 'nosniff'
-            response['Cache-Control'] = 'private, no-cache'
-            return response
-
-        # -------------------------------------------------------------
-        # 2B. PRIVATE HOTEL VERIFICATION DOCUMENTS (hotels/documents/)
-        # -------------------------------------------------------------
-        if clean_path.startswith('hotels/documents/'):
-            from hotels.models import HotelVerificationDocument
-            filename = os.path.basename(clean_path)
-            doc = HotelVerificationDocument.objects.filter(document_file=clean_path).select_related('hotel', 'hotel__owner').first()
-            if not doc:
-                doc = HotelVerificationDocument.objects.filter(document_file__endswith=filename).select_related('hotel', 'hotel__owner').first()
-
-            if not doc:
-                return Response({"error": "Verification document not found."}, status=status.HTTP_404_NOT_FOUND)
-
-            is_hotel_owner = bool(doc.hotel and doc.hotel.owner_id == user.id)
-            has_verification_perm = bool(
-                admin_access or
-                check_staff_permission(user, 'VERIFY_HOTELS') or
-                check_staff_permission(user, 'VIEW_HOTELS')
-            )
-
-            if not (is_hotel_owner or has_verification_perm):
-                return Response(
-                    {
-                        "success": False,
-                        "error": {
-                            "code": "PERMISSION_DENIED",
-                            "message": "You do not have permission to access private hotel verification and compliance documents."
-                        },
-                        "detail": "You do not have permission to access this document."
-                    },
-                    status=status.HTTP_403_FORBIDDEN
-                )
-
-            safe_filename = f"Document_{doc.document_type}_{doc.id}{os.path.splitext(full_path)[1]}"
-            response = FileResponse(open(full_path, 'rb'), content_type=get_safe_content_type(full_path))
-            response['X-Content-Type-Options'] = 'nosniff'
-            response['Content-Disposition'] = f'inline; filename="{safe_filename}"'
-            response['Cache-Control'] = 'private, no-cache'
-            return response
-
-        # -------------------------------------------------------------
-        # 2C. PRIVATE SUPPORT TICKET ATTACHMENTS (support_tickets/)
-        # -------------------------------------------------------------
-        if clean_path.startswith('support_tickets/'):
-            from payments.models import SupportTicket, TicketMessage
-            filename = os.path.basename(clean_path)
-            
-            ticket = SupportTicket.objects.filter(attachment=clean_path).first()
-            if not ticket:
-                ticket = SupportTicket.objects.filter(attachment__endswith=filename).first()
-            
-            if not ticket:
-                msg = TicketMessage.objects.filter(attachment=clean_path).select_related('ticket').first()
-                if not msg:
-                    msg = TicketMessage.objects.filter(attachment__endswith=filename).select_related('ticket').first()
-                if msg:
-                    ticket = msg.ticket
-
-            if not ticket:
-                return Response({"error": "Attachment not found."}, status=status.HTTP_404_NOT_FOUND)
-
-            is_ticket_creator = (ticket.user_id == user.id)
-            is_assigned_agent = (ticket.assigned_agent_id == user.id)
-            has_support_perm = bool(
-                admin_access or
-                check_staff_permission(user, 'RESOLVE_TICKETS') or
-                role in ['ADMIN', 'SUPER_ADMIN', 'STAFF']
-            )
-            is_related_host = bool(ticket.booking and ticket.booking.hotel and ticket.booking.hotel.owner_id == user.id)
-
-            if not (is_ticket_creator or is_assigned_agent or has_support_perm or is_related_host):
-                return Response(
-                    {
-                        "success": False,
-                        "error": {
-                            "code": "PERMISSION_DENIED",
-                            "message": "You do not have permission to access this private support ticket attachment."
-                        },
-                        "detail": "You do not have permission to view this ticket attachment."
-                    },
-                    status=status.HTTP_403_FORBIDDEN
-                )
-
-            safe_num = getattr(ticket, 'ticket_number', None) or getattr(ticket, 'id', 'att')
-            safe_filename = f"Ticket_{safe_num}_attachment{os.path.splitext(full_path)[1]}"
-            response = FileResponse(open(full_path, 'rb'), content_type=get_safe_content_type(full_path))
-            response['X-Content-Type-Options'] = 'nosniff'
-            response['Content-Disposition'] = f'inline; filename="{safe_filename}"'
-            response['Cache-Control'] = 'private, no-cache'
-            return response
-
-        # -------------------------------------------------------------
-        # 2D. ANY OTHER UNKNOWN MEDIA FILE: Admin Only
-        # -------------------------------------------------------------
-        if not admin_access:
-            return Response(
-                {"error": "Access to internal media resources is restricted."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        response = FileResponse(open(full_path, 'rb'), content_type=get_safe_content_type(full_path))
-        response['X-Content-Type-Options'] = 'nosniff'
-        return response
-
-
-class UserAvatarDownloadView(APIView):
-    """
-    Dedicated Authenticated Avatar Endpoint: /api/users/<pk>/avatar/
-    - 401 if unauthenticated
-    - 403 if unauthorized
-    - 200 with FileResponse if authorized
-    """
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request, pk):
-        try:
-            target_user = User.objects.get(pk=pk)
-        except User.DoesNotExist:
-            return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        if not target_user.avatar:
-            return Response({"error": "User has not uploaded an avatar."}, status=status.HTTP_404_NOT_FOUND)
-
-        # Authorization: self, admin, staff, or host
-        user = request.user
-        role = str(getattr(user, 'role', '')).upper()
-        is_self = (user.id == target_user.id)
-        is_staff_user = is_platform_admin(user) or role in ['ADMIN', 'SUPER_ADMIN', 'STAFF'] or user.is_staff
-        
-        is_authorized_host = False
-        if not (is_self or is_staff_user) and role in ['HOTEL_OWNER', 'HOST', 'OWNER']:
-            from bookings.models import Booking
+        if res_type == RESOURCE_USER_AVATAR:
+            from django.contrib.auth import get_user_model
             from hotels.models import HotelStaff
-            is_authorized_host = (
-                Booking.objects.filter(hotel__owner=user, customer=target_user).exists() or
-                HotelStaff.objects.filter(hotel__owner=user, user=target_user).exists()
+            User = get_user_model()
+            target_user = User.objects.filter(id=obj_id).first()
+            if not target_user or not target_user.avatar:
+                raise NotFound("Avatar not found.")
+            is_authorized = (
+                target_user.id == user.id
+                or is_platform_admin(user)
+                or HotelStaff.objects.filter(user=target_user, hotel__owner=user).exists()
             )
+            if not is_authorized:
+                raise PermissionDenied("You do not have permission to access this user's avatar.")
+            return _serve_field_file(target_user.avatar, "profile_avatar", is_public=False)
 
-        if not (is_self or is_staff_user or is_authorized_host):
-            return Response(
-                {"error": "You do not have permission to view this avatar."},
-                status=status.HTTP_403_FORBIDDEN
+        if res_type == RESOURCE_HOTEL_DOCUMENT:
+            from hotels.models import HotelVerificationDocument
+            doc = HotelVerificationDocument.objects.select_related('hotel', 'hotel__owner').filter(id=obj_id).first()
+            if not doc:
+                raise NotFound("Verification document not found.")
+            is_authorized = (
+                is_platform_admin(user)
+                or doc.hotel.owner_id == user.id
+                or _is_verification_staff(user)
             )
+            if not is_authorized:
+                raise PermissionDenied("You do not have permission to access this hotel verification document.")
+            if doc.document_file:
+                return _serve_field_file(doc.document_file, "verification_document", is_public=False)
+            if doc.document_url and is_safe_public_url(doc.document_url):
+                return redirect(doc.document_url)
+            raise NotFound("Document file not found.")
 
-        file_path = os.path.abspath(target_user.avatar.path) if hasattr(target_user.avatar, 'path') else os.path.join(settings.MEDIA_ROOT, str(target_user.avatar))
-        if not os.path.isfile(file_path):
-            return Response({"error": "Avatar file not found on storage."}, status=status.HTTP_404_NOT_FOUND)
-
-        response = FileResponse(open(file_path, 'rb'), content_type=get_safe_content_type(file_path))
-        response['X-Content-Type-Options'] = 'nosniff'
-        response['Cache-Control'] = 'private, no-cache'
-        return response
-
-
-class HotelDocumentDownloadView(APIView):
-    """
-    Dedicated Authenticated Document Download Endpoint:
-    /api/hotels/<hotel_pk>/documents/<pk>/download/ or /api/hotel-documents/<pk>/download/
-    - 401 if unauthenticated
-    - 403 if unauthorized
-    - 200 with FileResponse if authorized
-    """
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request, pk, hotel_pk=None):
-        from hotels.models import HotelVerificationDocument
-        doc = HotelVerificationDocument.objects.filter(pk=pk).select_related('hotel', 'hotel__owner').first()
-        if not doc:
-            return Response({"error": "Document not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        if hotel_pk and doc.hotel_id != int(hotel_pk):
-            return Response({"error": "Document does not belong to specified hotel."}, status=status.HTTP_400_BAD_REQUEST)
-
-        user = request.user
-        is_owner = bool(doc.hotel and doc.hotel.owner_id == user.id)
-        has_perm = is_platform_admin(user) or check_staff_permission(user, 'VERIFY_HOTELS') or check_staff_permission(user, 'VIEW_HOTELS')
-
-        if not (is_owner or has_perm):
-            return Response(
-                {"error": "You do not have permission to view or download this verification document."},
-                status=status.HTTP_403_FORBIDDEN
+        if res_type == RESOURCE_TICKET_ATTACHMENT:
+            from payments.models import SupportTicket
+            ticket = SupportTicket.objects.select_related('user', 'hotel', 'assigned_agent').filter(id=obj_id).first()
+            if not ticket:
+                raise NotFound("Support ticket attachment not found.")
+            is_authorized = (
+                is_platform_admin(user)
+                or ticket.user_id == user.id
+                or ticket.assigned_agent_id == user.id
+                or (ticket.hotel and ticket.hotel.owner_id == user.id)
+                or _is_support_staff(user)
             )
+            if not is_authorized:
+                raise PermissionDenied("You do not have permission to access this support ticket attachment.")
+            if ticket.attachment:
+                return _serve_field_file(ticket.attachment, "support_attachment", is_public=False)
+            if ticket.attachment_url and is_safe_public_url(ticket.attachment_url):
+                return redirect(ticket.attachment_url)
+            raise NotFound("Attachment file not found.")
 
-        if not doc.document_file:
-            return Response({"error": "Document file is not stored locally."}, status=status.HTTP_404_NOT_FOUND)
-
-        file_path = os.path.abspath(doc.document_file.path) if hasattr(doc.document_file, 'path') else os.path.join(settings.MEDIA_ROOT, str(doc.document_file))
-        if not os.path.isfile(file_path):
-            return Response({"error": "Physical document file not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        ext = os.path.splitext(file_path)[1]
-        safe_filename = f"Document_{doc.document_type}_{doc.id}{ext}"
-        response = FileResponse(open(file_path, 'rb'), content_type=get_safe_content_type(file_path))
-        response['X-Content-Type-Options'] = 'nosniff'
-        response['Content-Disposition'] = f'inline; filename="{safe_filename}"'
-        response['Cache-Control'] = 'private, no-cache'
-        return response
-
-
-class SupportTicketAttachmentDownloadView(APIView):
-    """
-    Dedicated Authenticated Ticket Attachment Endpoint:
-    /api/payments/support-tickets/<pk>/attachment/
-    - 401 if unauthenticated
-    - 403 if unauthorized
-    - 200 with FileResponse if authorized
-    """
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request, pk):
-        from payments.models import SupportTicket
-        ticket = SupportTicket.objects.filter(pk=pk).select_related('user', 'assigned_agent', 'booking', 'booking__hotel').first()
-        if not ticket or not ticket.attachment:
-            return Response({"error": "Attachment not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        user = request.user
-        role = str(getattr(user, 'role', '')).upper()
-        is_creator = (ticket.user_id == user.id)
-        is_assigned = (ticket.assigned_agent_id == user.id)
-        has_perm = is_platform_admin(user) or check_staff_permission(user, 'RESOLVE_TICKETS') or role in ['ADMIN', 'SUPER_ADMIN', 'STAFF']
-        is_host = bool(ticket.booking and ticket.booking.hotel and ticket.booking.hotel.owner_id == user.id)
-
-        if not (is_creator or is_assigned or has_perm or is_host):
-            return Response(
-                {"error": "You do not have permission to view or download this attachment."},
-                status=status.HTTP_403_FORBIDDEN
+        if res_type == RESOURCE_TICKET_MESSAGE_ATTACHMENT:
+            from payments.models import TicketMessage
+            msg = TicketMessage.objects.select_related(
+                'ticket', 'ticket__user', 'ticket__hotel', 'ticket__assigned_agent', 'sender'
+            ).filter(id=obj_id).first()
+            if not msg:
+                raise NotFound("Message attachment not found.")
+            ticket = msg.ticket
+            is_authorized = (
+                is_platform_admin(user)
+                or msg.sender_id == user.id
+                or ticket.user_id == user.id
+                or ticket.assigned_agent_id == user.id
+                or (ticket.hotel and ticket.hotel.owner_id == user.id)
+                or _is_support_staff(user)
             )
+            if not is_authorized:
+                raise PermissionDenied("You do not have permission to access this message attachment.")
+            if msg.attachment:
+                return _serve_field_file(msg.attachment, "ticket_message_attachment", is_public=False)
+            if msg.attachment_url and is_safe_public_url(msg.attachment_url):
+                return redirect(msg.attachment_url)
+            raise NotFound("Attachment file not found.")
 
-        file_path = os.path.abspath(ticket.attachment.path) if hasattr(ticket.attachment, 'path') else os.path.join(settings.MEDIA_ROOT, str(ticket.attachment))
-        if not os.path.isfile(file_path):
-            return Response({"error": "Physical attachment not found."}, status=status.HTTP_404_NOT_FOUND)
+        if res_type == RESOURCE_BOOKING_INVOICE:
+            from bookings.views import BookingInvoiceDownloadView
+            return BookingInvoiceDownloadView().get(request, str(obj_id))
 
-        ext = os.path.splitext(file_path)[1]
-        safe_num = getattr(ticket, 'ticket_number', None) or getattr(ticket, 'id', 'att')
-        safe_filename = f"Ticket_{safe_num}_attachment{ext}"
-        response = FileResponse(open(file_path, 'rb'), content_type=get_safe_content_type(file_path))
-        response['X-Content-Type-Options'] = 'nosniff'
-        response['Content-Disposition'] = f'inline; filename="{safe_filename}"'
-        response['Cache-Control'] = 'private, no-cache'
-        return response
+        raise NotFound("Requested resource was not found.")
+
+
+def safe_dev_media_serve(request, path):
+    """
+    Development media handler that strictly blocks direct unauthenticated access to private
+    subdirectories (documents, user avatars, support ticket attachments) even when DEBUG=True.
+    Public hotel/room photos remain servable for local development compatibility.
+    """
+    norm_path = str(path or '').lstrip('/').replace('\\', '/')
+    for private_prefix in PRIVATE_MEDIA_PREFIXES:
+        if norm_path.startswith(private_prefix):
+            return HttpResponseForbidden(
+                '{"error": "Direct access to private media storage paths is forbidden. Use authorized resource URLs."}',
+                content_type='application/json'
+            )
+    if not settings.DEBUG:
+        from django.http import Http404
+        raise Http404("Direct media serving is disabled when DEBUG is False.")
+    resp = django_static_serve(request, path, document_root=settings.MEDIA_ROOT)
+    resp['X-Content-Type-Options'] = 'nosniff'
+    return resp

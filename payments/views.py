@@ -317,8 +317,8 @@ class CreateOrderView(APIView):
             }, status=status.HTTP_200_OK)
 
         except Exception as e:
-            logger.error(f"Razorpay Order creation error: {str(e)}")
-            return Response({"error": f"Failed to create Razorpay payment order: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            logger.exception("Razorpay Order creation error")
+            return Response({"error": "Failed to create payment order. Please try again later."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class VerifyPaymentView(APIView):
@@ -400,7 +400,8 @@ class VerifyPaymentView(APIView):
         try:
             payment_detail = client.payment.fetch(razorpay_payment_id)
         except Exception as e:
-            return Response({"error": f"Failed to fetch payment status from Razorpay: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+            logger.warning("Failed to fetch payment status from Razorpay for booking %s: %s", booking_id, type(e).__name__)
+            return Response({"error": "Failed to verify payment status with payment provider."}, status=status.HTTP_400_BAD_REQUEST)
 
         expected_paise = int(round(booking.total_amount * 100))
 
@@ -1252,8 +1253,8 @@ class WebhookView(APIView):
             return Response({"status": "success", "event": event_type}, status=status.HTTP_200_OK)
 
         except Exception as e:
-            logger.error(f"Error processing webhook {event_id}: {str(e)}")
-            return Response({"error": f"Webhook processing error: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            logger.exception("Error processing webhook %s", event_id)
+            return Response({"error": "Webhook processing error."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class RetryPaymentView(APIView):
@@ -1368,7 +1369,8 @@ class RetryPaymentView(APIView):
             }, status=status.HTTP_200_OK)
 
         except Exception as e:
-            return Response({"error": f"Failed to retry payment order: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            logger.exception("Failed to retry payment order for booking %s", booking_id)
+            return Response({"error": "Failed to retry payment order. Please try again later."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 def _record_refund_failure(refund_record, booking_locked, refund_amount, err_text, user=None, admin_notes=None):
@@ -2430,9 +2432,9 @@ class RefundRetryView(APIView):
                     "updated_timestamps": (refund_record.processed_at or timezone.now()).isoformat()
                 }, status=status.HTTP_200_OK)
             except Exception as e:
-                err_text = str(e)
+                logger.exception("Refund retry failed for booking %s", booking_locked.booking_id)
                 return Response({
-                    "error": f"Refund retry failed: {err_text}",
+                    "error": "Refund retry failed with payment provider. Please verify details or check server logs.",
                     "booking_id": booking_locked.booking_id,
                     "cancellation_status": booking_locked.booking_status,
                     "refund_status": Refund.STATUS_REFUND_FAILED,
@@ -2442,7 +2444,7 @@ class RefundRetryView(APIView):
                     "payout_eligibility": False,
                     "host_payable_amount": 0.00,
                     "retry_count": refund_record.retry_count,
-                    "failure_details": err_text,
+                    "failure_details": "Provider refund execution failed.",
                     "updated_timestamps": timezone.now().isoformat()
                 }, status=status.HTTP_400_BAD_REQUEST)
 
@@ -2557,74 +2559,27 @@ class HostPayoutAccountView(APIView):
 
         current_password = str(data.get('current_password', '')).strip()
         user = request.user if (request.user and request.user.is_authenticated) else None
-        user_role = str(getattr(user, 'role', '')).upper() if user else ''
-        is_admin = user and (user.is_staff or user_role in ['ADMIN', 'SUPER_ADMIN'])
+        if not user:
+            return Response({"error": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        user_role = str(getattr(user, 'role', '')).upper()
+        is_admin = is_platform_admin(user)
 
         target_host_id = data.get('host_id')
-        target_username = data.get('username')
-        target_email = data.get('email')
 
         # IDOR Protection: Non-admin hosts cannot mutate other hosts' payout accounts
-        if user and not is_admin and target_host_id and str(target_host_id) != str(user.id):
+        if not is_admin and target_host_id and str(target_host_id) != str(user.id):
             return Response({"error": "Permission denied. You cannot modify another host's payout destination."}, status=status.HTTP_403_FORBIDDEN)
 
         issued_tokens = None
-        if not user:
-            # User not authenticated via JWT header; require password to authorize
-            if not current_password:
-                return Response(
-                    {"error": "Security requirement: Please enter your login password to authorize payout destination changes."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-            # Authenticate via username/email + current_password
-            candidate = None
-            if target_username:
-                candidate = authenticate(username=target_username, password=current_password)
-            if not candidate and target_email:
-                u_obj = User.objects.filter(email__iexact=target_email).first()
-                if u_obj and u_obj.check_password(current_password):
-                    candidate = u_obj
-            if not candidate and target_host_id:
-                u_obj = User.objects.filter(id=target_host_id).first()
-                if u_obj and u_obj.check_password(current_password):
-                    candidate = u_obj
-            if not candidate:
-                owner_obj = User.objects.filter(username='owner_rahul').first()
-                if owner_obj and owner_obj.check_password(current_password):
-                    candidate = owner_obj
-
-            if not candidate:
+        if current_password:
+            if not user.check_password(current_password):
                 return Response(
                     {"error": "Incorrect account password. Please enter your valid account login password."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            user = candidate
-            refresh = RefreshToken.for_user(user)
-            issued_tokens = {
-                'access': str(refresh.access_token),
-                'refresh': str(refresh)
-            }
-        else:
-            # User is already authenticated (JWT header or test client)
-            if current_password:
-                if not user.check_password(current_password):
-                    # Check if password matches owner_rahul
-                    owner_obj = User.objects.filter(username='owner_rahul').first()
-                    if owner_obj and owner_obj.check_password(current_password):
-                        user = owner_obj
-                        refresh = RefreshToken.for_user(user)
-                        issued_tokens = {
-                            'access': str(refresh.access_token),
-                            'refresh': str(refresh)
-                        }
-                    else:
-                        return Response(
-                            {"error": "Incorrect account password. Please enter your valid account login password."},
-                            status=status.HTTP_400_BAD_REQUEST
-                        )
 
-        if target_host_id and (user.is_staff or getattr(user, 'role', '') in ['ADMIN', 'SUPER_ADMIN']):
+        if target_host_id and is_admin:
             target_user = User.objects.filter(id=target_host_id).first()
             if target_user:
                 user = target_user
@@ -3417,7 +3372,8 @@ class VerifyPayoutStatusView(APIView):
                 "payout": HostPayoutSerializer(payout).data
             }, status=status.HTTP_200_OK)
         except Exception as e:
-            return Response({"error": f"Failed to verify provider status: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+            logger.warning("Failed to verify provider payout status for payout %s: %s", payout_id, type(e).__name__)
+            return Response({"error": "Failed to verify payout status with provider."}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class ToggleDisputeHoldView(APIView):
@@ -3754,6 +3710,9 @@ class SupportTicketListCreateView(generics.ListCreateAPIView):
         attachment_url = self.request.data.get('attachment_url', '')
         if attachment:
             validate_support_attachment(attachment)
+        if attachment_url:
+            from util.validators import validate_safe_external_url
+            attachment_url = validate_safe_external_url(str(attachment_url), allow_relative_resource=False)
         instance = serializer.save(user=self.request.user)
         if attachment:
             instance.attachment = attachment
@@ -3846,6 +3805,9 @@ class TicketMessageCreateView(APIView):
             attachment_url = request.data.get('attachment_url')
             if attachment:
                 validate_support_attachment(attachment)
+            if attachment_url:
+                from util.validators import validate_safe_external_url
+                attachment_url = validate_safe_external_url(str(attachment_url), allow_relative_resource=False)
 
             msg = TicketMessage.objects.create(
                 ticket=ticket,
@@ -3936,7 +3898,7 @@ class AdminAuditLogListView(generics.ListAPIView):
 
 
 class CreateHostSubscriptionOrderView(APIView):
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
         plan_id = request.data.get('plan_id', 'gold')
@@ -4033,11 +3995,11 @@ class CreateHostSubscriptionOrderView(APIView):
                     "formatted_activation_date": next_start.strftime("%d %b %Y"),
                     "formatted_expiration_date": next_end.strftime("%d %b %Y")
                 }, status=status.HTTP_200_OK)
-            return Response({"error": f"Failed to create Razorpay payment order: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            return Response({"error": "Failed to create subscription payment order. Please try again later."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class VerifyHostSubscriptionPaymentView(APIView):
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
         razorpay_order_id = request.data.get('razorpay_order_id')
@@ -4096,8 +4058,8 @@ class VerifyHostSubscriptionPaymentView(APIView):
         except SignatureVerificationError:
             return Response({"error": "Payment verification failed. Invalid Razorpay signature."}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
-            logger.error(f"Host subscription verification error: {str(e)}")
-            return Response({"error": f"Verification error: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            logger.exception("Host subscription verification error")
+            return Response({"error": "Subscription payment verification failed. Please try again later."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class HostSubscriptionView(APIView):
@@ -4406,7 +4368,7 @@ class HostSubscriptionHistoryView(APIView):
     GET /api/payments/host-subscriptions/history/
     GET /api/payments/subscription-history/
     """
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
         sub_view = HostSubscriptionView()

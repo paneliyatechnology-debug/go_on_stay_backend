@@ -270,6 +270,21 @@ class SmartNotificationClickthroughTests(TestCase):
         dest_hotel = resolve_notification_navigation(notification=notif_hotel, user=self.admin_user)
         self.assertEqual(dest_hotel['target_url'], f"/admin/verifications?hotel_id={self.hotel.id}")
 
+        # Aggregate Payout Day Alert without single ID must preserve target_url & record_exists=True
+        notif_payout_day = Notification.objects.create(
+            recipient=self.admin_user,
+            title='💰 Payout Day Alert: Aaj Host Payout Karne Ka Din Hai!',
+            message='Aapke paas 5 reservation(s) ka total ₹19,670.36 ready ho chuka hai.',
+            notification_type=Notification.TYPE_PAYOUT_DUE
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        click_res = self.client.post(f'/api/notifications/{notif_payout_day.id}/click/')
+        self.assertEqual(click_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(click_res.data['target_url'], '/admin/payouts')
+        self.assertEqual(click_res.data['fallback_url'], '/admin/payouts')
+        self.assertTrue(click_res.data['record_exists'])
+        self.assertTrue(click_res.data['is_read'])
+
     # =========================================================================
     # 4. STAFF DEPARTMENT ISOLATION DESTINATIONS
     # =========================================================================

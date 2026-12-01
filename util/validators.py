@@ -294,23 +294,73 @@ def validate_city_or_state(value, field_name="City"):
     return val_clean
 
 
+def validate_safe_external_url(url, allow_relative_resource=True):
+    """
+    Validates that a URL is safe for browser exposure:
+    - Rejects javascript:, data:, file:, vbscript: pseudo-protocols.
+    - Rejects private IPs (10.x, 172.16-31.x, 192.168.x), localhost, 127.0.0.1, 0.0.0.0,
+      internal hostnames, or raw backend ports (:8000, :5173, :5432, :6379).
+    - Allows relative opaque resource paths (/api/resources/...) if allow_relative_resource=True.
+    """
+    if not url or not isinstance(url, str):
+        return url
+    val = url.strip()
+    if not val:
+        return val
+
+    low = val.lower()
+    if low.startswith(('javascript:', 'data:', 'file:', 'vbscript:')):
+        raise serializers.ValidationError("Unsafe URL scheme is not permitted.")
+
+    if allow_relative_resource and val.startswith('/api/resources/'):
+        return val
+
+    if val.startswith('/media/'):
+        raise serializers.ValidationError("Raw internal media paths cannot be supplied directly.")
+
+    from urllib.parse import urlparse
+    import ipaddress
+
+    parsed = urlparse(val)
+    if parsed.scheme not in ('http', 'https'):
+        raise serializers.ValidationError("URL must use HTTP or HTTPS.")
+
+    host = (parsed.hostname or '').strip().lower()
+    if not host or host in ('localhost', '127.0.0.1', '0.0.0.0', 'web', 'backend', 'postgres', 'redis'):
+        raise serializers.ValidationError("Internal hostnames or loopback addresses are not permitted.")
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved or ip_obj.is_link_local:
+            raise serializers.ValidationError("Private or internal IP addresses are not permitted.")
+    except ValueError:
+        pass
+
+    if parsed.port in (8000, 8001, 5173, 5174, 3000, 5432, 6379):
+        raise serializers.ValidationError("Internal backend service ports are not permitted in URLs.")
+
+    return val
+
+
 # 12. Media & Upload Validators (P3-FINDING-08)
 def validate_upload_image(file):
     """
     Validates uploaded hotel/room/avatar images:
     - Maximum file size: 5 MB
     - Allowed extensions: .jpg, .jpeg, .png, .webp
+    - Magic byte inspection & executable rejection
+    - Randomizes filename with UUID to avoid leaking original private filenames
     """
     if not file:
         return file
-    
+
     max_size = 5 * 1024 * 1024  # 5 MB
     file_size = getattr(file, 'size', 0)
     if file_size > max_size:
         raise serializers.ValidationError(
             f"Image file size cannot exceed 5MB. Uploaded size: {file_size / (1024 * 1024):.2f}MB."
         )
-    
+
     import os
     import uuid
     ext = os.path.splitext(getattr(file, 'name', ''))[1].lower()
@@ -319,7 +369,26 @@ def validate_upload_image(file):
         raise serializers.ValidationError(
             f"Invalid image format '{ext}'. Allowed image formats: {', '.join(allowed)}."
         )
-    # Defense-in-depth: Randomize filename with UUID to prevent exposure of client private filenames or paths
+
+    # Read magic bytes if readable stream
+    if hasattr(file, 'read'):
+        pos = file.tell() if hasattr(file, 'tell') else 0
+        header = file.read(32)
+        if hasattr(file, 'seek'):
+            file.seek(pos)
+        if header.startswith((b'MZ', b'\x7fELF', b'#!', b'PK\x03\x04\x14\x00\x08')):
+            raise serializers.ValidationError("Executable and archive files are strictly prohibited.")
+        if header:
+            is_jpeg = header.startswith(b'\xff\xd8\xff')
+            is_png = header.startswith(b'\x89PNG\r\n\x1a\n')
+            is_webp = header.startswith(b'RIFF') and b'WEBP' in header[:16]
+            if ext in ('.jpg', '.jpeg') and not is_jpeg:
+                raise serializers.ValidationError("File content does not match genuine JPEG image format.")
+            elif ext == '.png' and not is_png:
+                raise serializers.ValidationError("File content does not match genuine PNG image format.")
+            elif ext == '.webp' and not is_webp:
+                raise serializers.ValidationError("File content does not match genuine WEBP image format.")
+
     if hasattr(file, 'name'):
         file.name = f"{uuid.uuid4().hex}{ext}"
     return file
@@ -330,18 +399,19 @@ def validate_upload_document(file):
     Validates uploaded verification/KYC documents:
     - Maximum file size: 10 MB
     - Allowed extensions: .pdf, .jpg, .jpeg, .png, .webp
-    - Sanitizes filename to secure UUID
+    - Magic byte inspection & executable rejection
+    - Randomizes filename with UUID to avoid leaking original private filenames
     """
     if not file:
         return file
-    
+
     max_size = 10 * 1024 * 1024  # 10 MB
     file_size = getattr(file, 'size', 0)
     if file_size > max_size:
         raise serializers.ValidationError(
             f"Document file size cannot exceed 10MB. Uploaded size: {file_size / (1024 * 1024):.2f}MB."
         )
-    
+
     import os
     import uuid
     ext = os.path.splitext(getattr(file, 'name', ''))[1].lower()
@@ -350,7 +420,28 @@ def validate_upload_document(file):
         raise serializers.ValidationError(
             f"Invalid document format '{ext}'. Allowed document formats: {', '.join(allowed)}."
         )
-    # Defense-in-depth: Randomize filename with UUID to prevent exposure of client private filenames or paths
+
+    if hasattr(file, 'read'):
+        pos = file.tell() if hasattr(file, 'tell') else 0
+        header = file.read(32)
+        if hasattr(file, 'seek'):
+            file.seek(pos)
+        if header.startswith((b'MZ', b'\x7fELF', b'#!', b'PK\x03\x04\x14\x00\x08')):
+            raise serializers.ValidationError("Executable and archive files are strictly prohibited.")
+        if header:
+            is_jpeg = header.startswith(b'\xff\xd8\xff')
+            is_png = header.startswith(b'\x89PNG\r\n\x1a\n')
+            is_webp = header.startswith(b'RIFF') and b'WEBP' in header[:16]
+            is_pdf = header.startswith(b'%PDF-')
+            if ext in ('.jpg', '.jpeg') and not is_jpeg:
+                raise serializers.ValidationError("File content does not match genuine JPEG image format.")
+            elif ext == '.png' and not is_png:
+                raise serializers.ValidationError("File content does not match genuine PNG image format.")
+            elif ext == '.webp' and not is_webp:
+                raise serializers.ValidationError("File content does not match genuine WEBP image format.")
+            elif ext == '.pdf' and not is_pdf:
+                raise serializers.ValidationError("File content does not match genuine PDF document format.")
+
     if hasattr(file, 'name'):
         file.name = f"{uuid.uuid4().hex}{ext}"
     return file

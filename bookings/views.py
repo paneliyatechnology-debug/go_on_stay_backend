@@ -230,7 +230,7 @@ class BookingListCreateView(generics.ListCreateAPIView):
             }
             booking.save(update_fields=['expires_at', 'price_snapshot'])
 
-            return Response(BookingSerializer(booking).data, status=status.HTTP_201_CREATED)
+            return Response(BookingSerializer(booking, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
 
 class BookingDetailView(generics.RetrieveAPIView):
@@ -1008,7 +1008,7 @@ class ResendBookingConfirmationEmailView(APIView):
         else:
             return Response({
                 "status": "failed",
-                "error": result.get("error") or "Failed to deliver confirmation email.",
+                "error": "Failed to deliver confirmation email. Please try again later.",
                 "booking_id": booking.booking_id
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -1026,17 +1026,15 @@ class BookingInvoiceDownloadView(APIView):
         if not booking:
             return Response({"error": "Booking not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        role = str(getattr(request.user, 'role', '')).upper()
         is_owner = (request.user == booking.customer)
-        is_host = (request.user == booking.hotel.owner)
+        is_authorized_staff_or_host = is_authorized_hotel_staff_or_owner_or_admin(request.user, booking.hotel, permission_field=None)
         is_res_staff = False
-        if role == 'STAFF':
+        if str(getattr(request.user, 'role', '')).upper() == 'STAFF':
             profile = getattr(request.user, 'staff_profile', None)
             dept_code = profile.department.code if (profile and profile.department) else ''
             is_res_staff = bool(Department.normalize_code(dept_code) == Department.CODE_RESERVATION or check_staff_permission(request.user, 'VIEW_BOOKINGS'))
-        is_staff = is_platform_admin(request.user) or is_res_staff or role == 'HOTEL_STAFF'
 
-        if not (is_owner or is_host or is_staff):
+        if not (is_owner or is_authorized_staff_or_host or is_res_staff):
             return Response({"error": "You do not have permission to view or download this invoice."}, status=status.HTTP_403_FORBIDDEN)
 
         if booking.payment_status != Booking.PAYMENT_PAID and booking.booking_status != Booking.STATUS_CONFIRMED:
@@ -1049,13 +1047,15 @@ class BookingInvoiceDownloadView(APIView):
             from rooms.utils import allocate_room_number_for_booking
             allocate_room_number_for_booking(booking)
 
-        from services.booking_email_service import generate_booking_confirmation_pdf
+        from services.booking_email_service import generate_booking_pdf
         from django.http import HttpResponse
 
-        pdf_bytes = generate_booking_confirmation_pdf(booking)
+        pdf_bytes = generate_booking_pdf(booking)
         response = HttpResponse(pdf_bytes, content_type='application/pdf')
         filename = f"Invoice_{booking.booking_id}.pdf"
         response['Content-Disposition'] = f'inline; filename="{filename}"'
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Cache-Control'] = 'private, no-store, max-age=0'
         return response
 
 

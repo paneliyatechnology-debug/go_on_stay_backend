@@ -73,10 +73,12 @@ class CloudinaryConfigCheckView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
+        from services.cloudinary_service import get_cloudinary_config
+        cloud_name, _, _ = get_cloudinary_config()
         configured = is_cloudinary_configured()
         return Response({
             "success": True,
             "configured": configured,
-            "cloud_name": getattr(request, 'cloud_name', 'bzb1bndw'),
+            "cloud_name": cloud_name,
             "supported_categories": list(CLOUDINARY_FOLDERS.keys())
         }, status=status.HTTP_200_OK)

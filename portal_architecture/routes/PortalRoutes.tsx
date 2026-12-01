@@ -57,6 +57,7 @@ import {
   PayoutProcessPage,
   PayoutHistoryPage
 } from '../pages/payouts/PayoutsPages';
+import { HostTasksPage } from '../pages/host/HostTasksPage';
 
 // Hotel Verification Functional Pages
 import {
@@ -227,6 +228,7 @@ export const PortalRoutes: React.FC = () => {
         <Route path="settlements" element={<div className="p-6 text-slate-800 font-semibold">Earnings & Settlement Statements</div>} />
         <Route path="payout-account" element={<div className="p-6 text-slate-800 font-semibold">Bank Account Setup</div>} />
         <Route path="reviews" element={<div className="p-6 text-slate-800 font-semibold">Guest Reviews</div>} />
+        <Route path="tasks" element={<HostTasksPage />} />
       </Route>
     </Routes>
   );

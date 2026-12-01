@@ -1,5 +1,6 @@
 import re
 import secrets
+import logging
 from decimal import Decimal
 from datetime import timedelta
 from django.conf import settings
@@ -43,6 +44,14 @@ from .utils import (
     log_staff_activity, create_staff_notification,
     send_staff_password_reset_email
 )
+from core.url_helpers import (
+    RESOURCE_HOTEL_DOCUMENT,
+    RESOURCE_HOTEL_IMAGE,
+    build_resource_url,
+    is_safe_public_url,
+)
+
+logger = logging.getLogger(__name__)
 from bookings.models import Booking
 from bookings.serializers import BookingSerializer
 from hotels.models import Hotel
@@ -1300,9 +1309,10 @@ class StaffRefundProcessView(APIView):
             }, status=status.HTTP_200_OK)
 
         except Exception as exc:
+            logger.exception("Staff refund processing failed for refund %s", pk)
             return Response({
                 "success": False,
-                "error": f"Failed to execute refund with provider: {str(exc)}"
+                "error": "Failed to execute refund with payment provider. Please try again or inspect server logs."
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -1919,12 +1929,17 @@ class StaffHotelVerificationDetailView(APIView):
 
         docs = []
         for d in hotel.verification_documents.all():
+            safe_doc_url = (
+                build_resource_url(RESOURCE_HOTEL_DOCUMENT, d.id)
+                if d.document_file
+                else (d.document_url if (d.document_url and is_safe_public_url(d.document_url)) else "")
+            )
             docs.append({
                 "id": d.id,
                 "document_type": d.document_type,
                 "document_type_label": d.get_document_type_display(),
                 "status": d.status,
-                "document_url": d.document_url or (f"/api/hotels/{d.hotel_id}/documents/{d.id}/download/" if d.document_file else ""),
+                "document_url": safe_doc_url,
                 "created_at": d.created_at.isoformat()
             })
 
@@ -2010,7 +2025,7 @@ class StaffHotelVerificationDetailView(APIView):
             "images": [
                 {
                     "id": img.id,
-                    "image_url": img.get_image_display(),
+                    "image_url": img.image_url if (img.image_url and is_safe_public_url(img.image_url)) else (build_resource_url(RESOURCE_HOTEL_IMAGE, img.id) if img.image else ''),
                     "caption": img.caption,
                     "is_primary": img.is_primary
                 }
@@ -2021,7 +2036,7 @@ class StaffHotelVerificationDetailView(APIView):
                     "id": doc.id,
                     "document_type": doc.document_type,
                     "status": doc.status,
-                    "document_url": doc.document_url or (f"/api/hotels/{doc.hotel_id}/documents/{doc.id}/download/" if doc.document_file else ''),
+                    "document_url": build_resource_url(RESOURCE_HOTEL_DOCUMENT, doc.id) if doc.document_file else (doc.document_url if (doc.document_url and is_safe_public_url(doc.document_url)) else ''),
                 }
                 for doc in hotel.verification_documents.all()
             ],
@@ -2254,6 +2269,11 @@ class StaffHotelDocumentsListView(APIView):
 
         docs = []
         for d in qs.order_by('-created_at')[:100]:
+            safe_doc_url = (
+                build_resource_url(RESOURCE_HOTEL_DOCUMENT, d.id)
+                if d.document_file
+                else (d.document_url if (d.document_url and is_safe_public_url(d.document_url)) else "")
+            )
             docs.append({
                 "id": d.id,
                 "hotel_id": d.hotel.id,
@@ -2262,7 +2282,7 @@ class StaffHotelDocumentsListView(APIView):
                 "document_type": d.document_type,
                 "document_type_label": d.get_document_type_display(),
                 "status": d.status,
-                "document_url": d.document_url or (f"/api/hotels/{d.hotel_id}/documents/{d.id}/download/" if d.document_file else ""),
+                "document_url": safe_doc_url,
                 "created_at": d.created_at.isoformat()
             })
         return Response({"success": True, "documents": docs}, status=status.HTTP_200_OK)
@@ -2288,8 +2308,10 @@ class StaffNotificationListView(APIView):
             qs = StaffNotification.objects.filter(
                 Q(recipient=profile) | Q(department=profile.department)
             ).distinct()
-        else:
+        elif is_platform_admin(user):
             qs = StaffNotification.objects.all()
+        else:
+            qs = StaffNotification.objects.none()
 
         unread_count = qs.filter(is_read=False).count()
         unread_only = str(request.query_params.get('unread_only', '')).lower() in ['true', '1']

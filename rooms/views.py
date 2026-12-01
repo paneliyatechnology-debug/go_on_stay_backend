@@ -1,13 +1,14 @@
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework.throttling import ScopedRateThrottle
 from datetime import datetime
 import re
 from .models import Room, RoomImage, RoomCalendarBlock
 from .serializers import RoomSerializer, RoomCreateUpdateSerializer, RoomImageSerializer, RoomCalendarBlockSerializer
 from .utils import get_available_room_count, get_room_numbers_availability
 from hotels.models import Hotel
-from util.validators import parse_flexible_date
+from util.validators import parse_flexible_date, validate_upload_image, validate_safe_external_url
 
 class RoomListView(generics.ListCreateAPIView):
     queryset = Room.objects.filter(hotel__is_deleted=False).order_by('price_per_night')
@@ -284,6 +285,8 @@ class CheckAvailabilityView(APIView):
 
 class RoomImageUploadView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'upload'
 
     def post(self, request, pk):
         try:
@@ -303,6 +306,11 @@ class RoomImageUploadView(APIView):
             if not image and not image_url:
                 return Response({"error": "Please provide an image file or URL."}, status=status.HTTP_400_BAD_REQUEST)
 
+            if image:
+                image = validate_upload_image(image)
+            if image_url:
+                image_url = validate_safe_external_url(str(image_url), allow_relative_resource=False)
+
             if is_primary:
                 room.images.filter(is_primary=True).update(is_primary=False)
 
@@ -312,7 +320,7 @@ class RoomImageUploadView(APIView):
                 image_url=image_url,
                 is_primary=is_primary
             )
-            return Response(RoomImageSerializer(room_image).data, status=status.HTTP_201_CREATED)
+            return Response(RoomImageSerializer(room_image, context={'request': request}).data, status=status.HTTP_201_CREATED)
         except Room.DoesNotExist:
             return Response({"error": "Room not found."}, status=status.HTTP_404_NOT_FOUND)
 

@@ -94,11 +94,66 @@ export function resolveNotificationDestination(
 
   // 1. ADMIN
   if (isAdmin) {
-    if (bookingId) return { targetUrl: `/admin/bookings?booking_id=${bookingId}`, targetEntityType: 'booking', targetEntityId: bookingId, fallbackUrl: '/admin/bookings', action: 'highlight_record', recordExists: true };
-    if (ticketId) return { targetUrl: `/admin/support?ticket_id=${ticketId}`, targetEntityType: 'ticket', targetEntityId: ticketId, fallbackUrl: '/admin/support', action: 'highlight_record', recordExists: true };
-    if (refundId) return { targetUrl: `/admin/refunds?refund_id=${refundId}`, targetEntityType: 'refund', targetEntityId: refundId, fallbackUrl: '/admin/refunds', action: 'highlight_record', recordExists: true };
-    if (payoutId) return { targetUrl: `/admin/payouts?payout_id=${payoutId}`, targetEntityType: 'payout', targetEntityId: payoutId, fallbackUrl: '/admin/payouts', action: 'highlight_record', recordExists: true };
-    if (hotelId) return { targetUrl: `/admin/verifications?hotel_id=${hotelId}`, targetEntityType: 'hotel', targetEntityId: hotelId, fallbackUrl: '/admin/verifications', action: 'highlight_record', recordExists: true };
+    if (bookingId || type.includes('BOOKING') || type.includes('STAY') || type.includes('CHECK')) {
+      return {
+        targetUrl: bookingId ? `/admin/bookings?booking_id=${bookingId}` : '/admin/bookings',
+        targetEntityType: 'booking',
+        targetEntityId: bookingId || '',
+        fallbackUrl: '/admin/bookings',
+        action: bookingId ? 'highlight_record' : 'view_list',
+        recordExists: true
+      };
+    }
+    if (ticketId || type.includes('SUPPORT') || type.includes('TICKET')) {
+      return {
+        targetUrl: ticketId ? `/admin/support?ticket_id=${ticketId}` : '/admin/support',
+        targetEntityType: 'ticket',
+        targetEntityId: ticketId || '',
+        fallbackUrl: '/admin/support',
+        action: ticketId ? 'highlight_record' : 'view_list',
+        recordExists: true
+      };
+    }
+    if (refundId || type.includes('REFUND') || type.includes('CLAIM')) {
+      return {
+        targetUrl: refundId ? `/admin/refunds?refund_id=${refundId}` : '/admin/refunds',
+        targetEntityType: 'refund',
+        targetEntityId: refundId || '',
+        fallbackUrl: '/admin/refunds',
+        action: refundId ? 'highlight_record' : 'view_list',
+        recordExists: true
+      };
+    }
+    if (payoutId || type.includes('PAYOUT') || type.includes('SETTLEMENT') || type.includes('ESCROW')) {
+      return {
+        targetUrl: payoutId ? `/admin/payouts?payout_id=${payoutId}` : '/admin/payouts',
+        targetEntityType: 'payout',
+        targetEntityId: payoutId || '',
+        fallbackUrl: '/admin/payouts',
+        action: payoutId ? 'highlight_record' : 'view_list',
+        recordExists: true
+      };
+    }
+    if (hotelId || type.includes('HOTEL') || type.includes('VERIFICATION')) {
+      return {
+        targetUrl: hotelId ? `/admin/verifications?hotel_id=${hotelId}` : '/admin/verifications',
+        targetEntityType: 'hotel',
+        targetEntityId: hotelId || '',
+        fallbackUrl: '/admin/verifications',
+        action: hotelId ? 'highlight_record' : 'view_list',
+        recordExists: true
+      };
+    }
+    if (type.includes('PAYMENT')) {
+      return {
+        targetUrl: '/admin/payments',
+        targetEntityType: 'payment',
+        targetEntityId: '',
+        fallbackUrl: '/admin/payments',
+        action: 'view_list',
+        recordExists: true
+      };
+    }
     return { targetUrl: '/admin/dashboard', targetEntityType: 'general', targetEntityId: '', fallbackUrl: '/admin/dashboard', action: 'view_dashboard', recordExists: true };
   }
 
@@ -171,7 +226,7 @@ function sanitizeDestinationForRole(url: string, user: UserSession | null, fallb
   const dept = (user.department || 'RESERVATION').toUpperCase();
 
   if (isAdmin) {
-    if (url.startsWith('/admin')) return url;
+    if (url.startsWith('/admin') || url.startsWith('/dashboard')) return url;
     return '/admin/dashboard';
   }
 
@@ -216,7 +271,7 @@ export async function handleNotificationClick(options: NotificationClickOptions)
     navigate,
     showToast,
     onMarkReadOptimistic,
-    apiBaseUrl = process.env.REACT_APP_API_URL || process.env.VITE_API_URL || '',
+    apiBaseUrl = (typeof process !== 'undefined' && process.env ? process.env.REACT_APP_API_URL : '') || '',
     token = localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || ''
   } = options;
 

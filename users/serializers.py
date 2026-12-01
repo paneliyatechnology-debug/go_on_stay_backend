@@ -4,9 +4,10 @@ from django.contrib.auth.password_validation import validate_password
 from util.validators import (
     clean_indian_phone, clean_email,
     validate_indian_bank_account, validate_indian_ifsc,
-    validate_indian_upi, validate_minimum_age
+    validate_indian_upi, validate_minimum_age,
+    validate_upload_image, validate_safe_external_url
 )
-from core.url_helpers import to_browser_safe_url
+from core.url_helpers import RESOURCE_USER_AVATAR, build_resource_url, is_safe_public_url
 
 User = get_user_model()
 
@@ -23,23 +24,26 @@ class HybridAvatarField(serializers.Field):
             if not val:
                 return None
             if val.startswith(('http://', 'https://')):
-                return val
-            if val.startswith(('users/avatars/', '/media/')):
+                return validate_safe_external_url(val, allow_relative_resource=False)
+            if val.startswith('users/avatars/'):
                 return val
             raise serializers.ValidationError("Invalid image URL or path format.")
         from django.core.files.uploadedfile import UploadedFile
         if isinstance(data, UploadedFile):
-            from util.validators import validate_upload_image
             return validate_upload_image(data)
         raise serializers.ValidationError("Expected an image file or a valid Cloudinary image URL.")
 
     def to_representation(self, value):
         if not value:
             return None
-        val_str = str(value)
-        if hasattr(value, 'url'):
-            val_str = value.url
-        return to_browser_safe_url(val_str, self.context.get('request'))
+        val_str = str(value).strip()
+        if val_str.startswith(('http://', 'https://')) and is_safe_public_url(val_str):
+            return val_str
+        instance = getattr(self, 'parent', None)
+        obj = getattr(instance, 'instance', None) if instance else None
+        if obj and getattr(obj, 'id', None):
+            return build_resource_url(RESOURCE_USER_AVATAR, obj.id)
+        return None
 
 class UserSerializer(serializers.ModelSerializer):
     payout_account = serializers.SerializerMethodField()
@@ -76,10 +80,12 @@ class UserSerializer(serializers.ModelSerializer):
     def get_avatar(self, obj):
         if not obj.avatar:
             return None
-        val_str = str(obj.avatar)
-        if hasattr(obj.avatar, 'url'):
-            val_str = obj.avatar.url
-        return to_browser_safe_url(val_str, self.context.get('request'))
+        val_str = str(obj.avatar).strip()
+        if val_str.startswith(('http://', 'https://')) and is_safe_public_url(val_str):
+            return val_str
+        if getattr(obj, 'id', None):
+            return build_resource_url(RESOURCE_USER_AVATAR, obj.id)
+        return None
 
     def get_hotels_count(self, obj):
         if hasattr(obj, 'hotels'):

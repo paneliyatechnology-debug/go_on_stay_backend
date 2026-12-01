@@ -152,7 +152,9 @@ def verify_record_exists(entity_type, entity_id, booking_obj=None):
     Prevents broken navigation when a record was cancelled, deleted, or purged.
     """
     if not entity_id and not booking_obj:
-        return False
+        # Aggregate/list alerts (e.g. daily Payout Day Alert) target a listing page
+        # rather than a single deleted record.
+        return True
     if booking_obj:
         return True
 
@@ -255,7 +257,7 @@ def resolve_notification_navigation(
             fallback = '/admin/refunds'
             target = f"/admin/refunds?refund_id={entity_id}" if (record_exists and entity_id) else fallback
             action = 'highlight_record' if entity_id else 'view_list'
-        elif entity_type == 'payout':
+        elif entity_type in ['payout', 'settlement', 'escrow']:
             fallback = '/admin/payouts'
             target = f"/admin/payouts?payout_id={entity_id}" if (record_exists and entity_id) else fallback
             action = 'highlight_record' if entity_id else 'view_list'

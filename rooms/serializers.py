@@ -2,6 +2,7 @@ from rest_framework import serializers
 from .models import Room, RoomImage, RoomCalendarBlock
 from hotels.serializers import AmenitySerializer
 from .utils import get_available_room_count, get_room_numbers_availability
+from core.url_helpers import RESOURCE_ROOM_IMAGE, build_resource_url, is_safe_public_url
 
 class RoomImageSerializer(serializers.ModelSerializer):
     display_url = serializers.SerializerMethodField()
@@ -11,7 +12,21 @@ class RoomImageSerializer(serializers.ModelSerializer):
         fields = ('id', 'image', 'image_url', 'display_url', 'is_primary')
 
     def get_display_url(self, obj):
-        return obj.get_image_display()
+        if obj.image_url and is_safe_public_url(obj.image_url):
+            return obj.image_url
+        if obj.image:
+            return build_resource_url(RESOURCE_ROOM_IMAGE, obj.id)
+        return ''
+
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        safe_url = self.get_display_url(instance)
+        ret['display_url'] = safe_url
+        if instance.image and not instance.image_url:
+            ret['image'] = safe_url
+        elif ret.get('image') and not is_safe_public_url(str(ret['image'])):
+            ret['image'] = safe_url or None
+        return ret
 
 class RoomCalendarBlockSerializer(serializers.ModelSerializer):
     class Meta:
@@ -50,11 +65,17 @@ class RoomSerializer(serializers.ModelSerializer):
             imgs = obj._prefetched_objects_cache['images']
             primary = next((img for img in imgs if getattr(img, 'is_primary', False)), None) or (imgs[0] if imgs else None)
             if primary:
-                return primary.get_image_display()
+                if primary.image_url and is_safe_public_url(primary.image_url):
+                    return primary.image_url
+                if primary.image:
+                    return build_resource_url(RESOURCE_ROOM_IMAGE, primary.id)
         else:
             primary = obj.images.filter(is_primary=True).first() or obj.images.first()
             if primary:
-                return primary.get_image_display()
+                if primary.image_url and is_safe_public_url(primary.image_url):
+                    return primary.image_url
+                if primary.image:
+                    return build_resource_url(RESOURCE_ROOM_IMAGE, primary.id)
         return "https://images.unsplash.com/photo-1611892440504-42a792e24d32?auto=format&fit=crop&w=800&q=80"
 
     def _get_avail(self, obj):

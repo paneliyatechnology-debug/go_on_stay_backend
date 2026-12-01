@@ -1,13 +1,25 @@
 from rest_framework import serializers
+from django.contrib.auth import get_user_model
 from .models import Hotel, HotelImage, Amenity, HotelVerificationDocument, HotelStaff, DeletedHotelArchive
 from django.db.models import Min
-from users.serializers import UserSerializer
+from core.url_helpers import (
+    RESOURCE_HOTEL_DOCUMENT,
+    RESOURCE_HOTEL_IMAGE,
+    RESOURCE_USER_AVATAR,
+    build_resource_url,
+    is_safe_public_url,
+    to_browser_safe_url,
+)
+from staff.permissions import is_platform_admin, check_staff_permission
+from staff.models import Department
 from util.validators import (
     validate_hotel_name,
     validate_hotel_address,
     validate_indian_pincode,
     validate_city_or_state,
 )
+
+User = get_user_model()
 
 class AmenitySerializer(serializers.ModelSerializer):
     class Meta:
@@ -22,26 +34,59 @@ class HotelImageSerializer(serializers.ModelSerializer):
         fields = ('id', 'image', 'image_url', 'display_url', 'caption', 'is_primary')
 
     def get_display_url(self, obj):
-        return obj.get_image_display()
+        if obj.image_url and is_safe_public_url(obj.image_url):
+            return obj.image_url
+        if obj.image:
+            return build_resource_url(RESOURCE_HOTEL_IMAGE, obj.id)
+        return ''
+
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        safe_url = self.get_display_url(instance)
+        ret['display_url'] = safe_url
+        if instance.image and not instance.image_url:
+            ret['image'] = safe_url
+        elif ret.get('image') and not is_safe_public_url(str(ret['image'])):
+            ret['image'] = safe_url or None
+        return ret
 
 class HotelVerificationDocumentSerializer(serializers.ModelSerializer):
     document_display_type = serializers.CharField(source='get_document_type_display', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
-    document_file = serializers.SerializerMethodField()
 
     class Meta:
         model = HotelVerificationDocument
         fields = ('id', 'hotel', 'document_type', 'document_display_type', 'document_url', 'document_file', 'status', 'status_display', 'rejection_reason', 'created_at')
         read_only_fields = ('id', 'created_at')
 
-    def get_document_file(self, obj):
-        if not obj.document_file:
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        if instance.document_file:
+            opaque_url = build_resource_url(RESOURCE_HOTEL_DOCUMENT, instance.id)
+            ret['document_file'] = opaque_url
+            if not instance.document_url or not is_safe_public_url(str(instance.document_url)):
+                ret['document_url'] = opaque_url
+        elif ret.get('document_url') and not is_safe_public_url(str(ret['document_url'])):
+            ret['document_url'] = build_resource_url(RESOURCE_HOTEL_DOCUMENT, instance.id)
+        return ret
+
+
+class HotelStaffUserSummarySerializer(serializers.ModelSerializer):
+    """Minimal user details for hotel staff listings (excludes Razorpay/payout credentials)."""
+    avatar = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = ('id', 'username', 'first_name', 'last_name', 'email', 'phone_number', 'role', 'avatar', 'is_blocked')
+
+    def get_avatar(self, obj):
+        if not obj.avatar:
             return None
-        # Return secure authenticated download endpoint rather than internal disk path
-        return f"/api/hotels/{obj.hotel_id}/documents/{obj.id}/download/"
+        return to_browser_safe_url(obj.avatar, RESOURCE_USER_AVATAR, obj.id) or None
+
 
 class HotelStaffSerializer(serializers.ModelSerializer):
-    user_details = UserSerializer(source='user', read_only=True)
+    user_details = HotelStaffUserSummarySerializer(source='user', read_only=True)
 
     class Meta:
         model = HotelStaff
@@ -57,7 +102,7 @@ class HotelSerializer(serializers.ModelSerializer):
     owner_is_blocked = serializers.SerializerMethodField()
     starting_price = serializers.SerializerMethodField()
     primary_image = serializers.SerializerMethodField()
-    verification_documents = HotelVerificationDocumentSerializer(many=True, read_only=True)
+    verification_documents = serializers.SerializerMethodField()
     guest_rating = serializers.SerializerMethodField()
     reviews_count = serializers.SerializerMethodField()
     is_available = serializers.SerializerMethodField()
@@ -108,7 +153,45 @@ class HotelSerializer(serializers.ModelSerializer):
         _, total_avail = self._get_hotel_room_availabilities(obj)
         return total_avail
 
+    def _can_view_hotel_private_details(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        if not (user and user.is_authenticated):
+            return False
+        if is_platform_admin(user):
+            return True
+        if obj.owner_id == user.id:
+            return True
+        # Cache staff verification capability per request/serializer instance to preserve N+1 query budget
+        cache_attr = '_is_verification_staff_cached'
+        if not hasattr(self, cache_attr):
+            is_ver_staff = False
+            if str(getattr(user, 'role', '')).upper() == 'STAFF':
+                profile = getattr(user, 'staff_profile', None)
+                if profile and profile.is_active_account:
+                    dept_code = profile.department.code if profile.department else ''
+                    if (
+                        Department.normalize_code(dept_code) == Department.CODE_HOTEL_VERIFICATION
+                        or check_staff_permission(user, 'VERIFY_HOTEL')
+                        or check_staff_permission(user, 'REVIEW_DOCUMENTS')
+                        or check_staff_permission(user, 'VIEW_HOTELS')
+                    ):
+                        is_ver_staff = True
+            setattr(self, cache_attr, is_ver_staff)
+        return getattr(self, cache_attr)
+
+    def get_verification_documents(self, obj):
+        if not self._can_view_hotel_private_details(obj):
+            return []
+        if hasattr(obj, '_prefetched_objects_cache') and 'verification_documents' in obj._prefetched_objects_cache:
+            docs = obj._prefetched_objects_cache['verification_documents']
+        else:
+            docs = obj.verification_documents.all()
+        return HotelVerificationDocumentSerializer(docs, many=True, context=self.context).data
+
     def get_owner_is_blocked(self, obj):
+        if not self._can_view_hotel_private_details(obj):
+            return False
         return bool(obj.owner and obj.owner.is_blocked)
 
     def get_guest_rating(self, obj):
@@ -147,9 +230,13 @@ class HotelSerializer(serializers.ModelSerializer):
         return obj.owner.first_name or obj.owner.username or f"Owner #{obj.owner.id}"
 
     def get_owner_email(self, obj):
+        if not self._can_view_hotel_private_details(obj):
+            return None
         return obj.owner.email if obj.owner else ""
 
     def get_owner_phone(self, obj):
+        if not self._can_view_hotel_private_details(obj):
+            return None
         return obj.owner.phone_number if obj.owner else ""
 
     def get_starting_price(self, obj):
@@ -169,11 +256,17 @@ class HotelSerializer(serializers.ModelSerializer):
             images = obj._prefetched_objects_cache['images']
             primary = next((img for img in images if getattr(img, 'is_primary', False)), None) or (images[0] if images else None)
             if primary:
-                return primary.get_image_display()
+                if primary.image_url and is_safe_public_url(primary.image_url):
+                    return primary.image_url
+                if primary.image:
+                    return build_resource_url(RESOURCE_HOTEL_IMAGE, primary.id)
         else:
             primary = obj.images.filter(is_primary=True).first() or obj.images.first()
             if primary:
-                return primary.get_image_display()
+                if primary.image_url and is_safe_public_url(primary.image_url):
+                    return primary.image_url
+                if primary.image:
+                    return build_resource_url(RESOURCE_HOTEL_IMAGE, primary.id)
         
         DEFAULT_HOTEL_IMAGES = [
             'https://images.unsplash.com/photo-1566073771259-6a8506099945?auto=format&fit=crop&w=800&q=80',
@@ -197,33 +290,6 @@ class HotelSerializer(serializers.ModelSerializer):
         if value:
             return validate_hotel_address(value)
         return value
-
-    def to_representation(self, instance):
-        ret = super().to_representation(instance)
-        request = self.context.get('request')
-        user = getattr(request, 'user', None) if request else None
-
-        # Determine authorization: owner, platform admin, or assigned staff
-        is_owner = bool(user and user.is_authenticated and instance.owner_id == user.id)
-        role = str(getattr(user, 'role', '')).upper() if user else ''
-        is_admin_or_staff = bool(
-            user and user.is_authenticated and (
-                getattr(user, 'is_superuser', False) or
-                getattr(user, 'is_staff', False) or
-                role in ['ADMIN', 'SUPER_ADMIN', 'STAFF']
-            )
-        )
-
-        # Least-privilege PII redaction: Anonymous visitors and other customers
-        # must never receive the owner's private email, phone, or internal verification documents
-        if not (is_owner or is_admin_or_staff):
-            ret['owner_email'] = ''
-            ret['owner_phone'] = ''
-            ret['verification_documents'] = []
-            ret['rejection_reason'] = None
-            ret['owner_is_blocked'] = False
-
-        return ret
 
 class HotelCreateUpdateSerializer(serializers.ModelSerializer):
     amenity_ids = serializers.ListField(

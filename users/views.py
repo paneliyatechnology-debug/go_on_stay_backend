@@ -463,10 +463,10 @@ class ForgotPasswordView(APIView):
         try:
             mail_sent = send_otp_email(user.email, otp)
         except Exception as e:
-            logger.error(f"Failed to deliver forgot password OTP email to {user.email}: {e}")
+            logger.error(f"Failed to deliver forgot password OTP email for user_id={user.id}: {type(e).__name__}")
 
         if not mail_sent:
-            logger.error(f"SMTP delivery failed for forgot password OTP to {user.email}")
+            logger.error(f"SMTP delivery failed for forgot password OTP for user_id={user.id}")
 
         # Create masked email display: e.g. p***a@gmail.com
         parts = user.email.split('@')
@@ -477,13 +477,11 @@ class ForgotPasswordView(APIView):
             else:
                 masked = name_p[0] + '*@' + domain_p
         else:
-            masked = user.email
+            masked = "***"
 
-        # SAFE RESPONSE: Never disclose plaintext OTP or dev_hint_otp
+        # SAFE RESPONSE: Never disclose plaintext OTP, dev_hint_otp, or unmasked email on username lookup
         return Response({
             "message": f"6-digit verification code sent to {masked}.",
-            "email": user.email,
-            "username": user.username,
             "masked_email": masked,
             "mail_sent": mail_sent,
         }, status=status.HTTP_200_OK)
@@ -495,13 +493,22 @@ class ResetPasswordView(APIView):
     throttle_scope = 'password_reset'
 
     def post(self, request):
-        email = str(request.data.get('email') or '').strip()
+        raw_identifier = str(
+            request.data.get('email') or request.data.get('identifier') or request.data.get('username') or ''
+        ).strip()
         otp = str(request.data.get('otp') or '').strip()
         new_password = request.data.get('new_password')
         confirm_password = request.data.get('confirm_password') or request.data.get('password_confirm')
 
-        if not email or not otp:
-            return Response({"error": "Email address and 6-digit OTP code are required."}, status=status.HTTP_400_BAD_REQUEST)
+        if not raw_identifier or not otp:
+            return Response({"error": "Email address (or username) and 6-digit OTP code are required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Resolve email cleanly if username/identifier was passed
+        email = raw_identifier
+        if '@' not in raw_identifier:
+            matched_user = User.objects.filter(username__iexact=raw_identifier).first()
+            if matched_user and matched_user.email:
+                email = matched_user.email
 
         if not new_password:
             return Response({"error": "Please enter your new password."}, status=status.HTTP_400_BAD_REQUEST)
@@ -657,8 +664,26 @@ class UserRoleChangeView(APIView):
             return Response({"error": f"Invalid role. Must be one of: {', '.join(valid_roles)}"}, status=status.HTTP_400_BAD_REQUEST)
         try:
             user = User.objects.get(pk=pk)
+            if user.is_superuser and not request.user.is_superuser:
+                return Response({"error": "Cannot modify superuser role."}, status=status.HTTP_403_FORBIDDEN)
+            if user == request.user:
+                return Response({"error": "Cannot change your own admin role."}, status=status.HTTP_400_BAD_REQUEST)
+            old_role = user.role
             user.role = role
-            user.save()
+            user.save(update_fields=['role'])
+            try:
+                from payments.models import AuditLog
+                AuditLog.objects.create(
+                    user=request.user,
+                    action='CHANGE_USER_ROLE',
+                    entity_type='User',
+                    entity_id=str(user.id),
+                    old_values={'role': old_role},
+                    new_values={'role': role},
+                    ip_address=request.META.get('REMOTE_ADDR')
+                )
+            except Exception:
+                pass
             return Response({"message": f"User {user.username}'s role changed to {role}.", "role": user.role})
         except User.DoesNotExist:
             return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -672,6 +697,8 @@ class UserDeleteView(APIView):
             user = User.objects.get(pk=pk)
             if user.is_superuser:
                 return Response({"error": "Cannot delete superuser account."}, status=status.HTTP_400_BAD_REQUEST)
+            if user == request.user:
+                return Response({"error": "Cannot delete your own admin account."}, status=status.HTTP_400_BAD_REQUEST)
 
             has_bookings = user.bookings.exists() if hasattr(user, 'bookings') else False
             has_hotels = user.hotels.exists() if hasattr(user, 'hotels') else False
@@ -688,7 +715,21 @@ class UserDeleteView(APIView):
             from django.db.models import ProtectedError
             try:
                 username = user.username
+                target_id = str(user.id)
                 user.delete()
+                try:
+                    from payments.models import AuditLog
+                    AuditLog.objects.create(
+                        user=request.user,
+                        action='DELETE_USER',
+                        entity_type='User',
+                        entity_id=target_id,
+                        old_values={'username': username},
+                        new_values={'deleted': True},
+                        ip_address=request.META.get('REMOTE_ADDR')
+                    )
+                except Exception:
+                    pass
                 return Response({"message": f"User account '{username}' deleted permanently."})
             except ProtectedError:
                 return Response({
@@ -700,6 +741,8 @@ class UserDeleteView(APIView):
 
 class CheckEmailView(APIView):
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'check_email'
 
     def _check(self, email_input):
         from util.validators import clean_email

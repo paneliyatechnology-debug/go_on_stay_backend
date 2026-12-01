@@ -31,7 +31,7 @@ export interface NavigationResponse {
   code?: string;
 }
 
-const API_BASE_URL = process.env.REACT_APP_API_URL || process.env.VITE_API_URL || '';
+const API_BASE_URL = process.env.REACT_APP_API_URL || '';
 
 function authHeaders(token: string) {
   return {
@@ -531,4 +531,146 @@ export async function fetchUnreadNotificationCount(token?: string) {
     headers: authHeaders(t)
   });
   return handleResponse(res, 'Failed to fetch unread notification count');
+}
+
+// =============================================================================
+// 8. HOTEL OWNER TASK MANAGEMENT APIS (/api/tasks/)
+// =============================================================================
+
+export interface OwnerTask {
+  id: number;
+  owner: number;
+  owner_name: string;
+  hotel: number | null;
+  hotel_name: string | null;
+  title: string;
+  description: string;
+  category: string;
+  priority: 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
+  status: 'PENDING' | 'IN_PROGRESS' | 'COMPLETED' | 'VERIFIED';
+  is_overdue: boolean;
+  rejection_reason: string;
+  due_date: string | null;
+  start_date: string | null;
+  completed_at: string | null;
+  verified_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OwnerTaskStats {
+  total_tasks: number;
+  pending_tasks: number;
+  in_progress_tasks: number;
+  completed_tasks: number;
+  verified_tasks: number;
+  overdue_tasks: number;
+}
+
+export async function fetchOwnerTasks(params: Record<string, any> = {}, token?: string) {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const cleanParams: Record<string, string> = {};
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      cleanParams[k] = String(v);
+    }
+  });
+  const query = new URLSearchParams(cleanParams).toString();
+  const res = await fetch(`${API_BASE_URL}/api/tasks/${query ? `?${query}` : ''}`, {
+    headers: authHeaders(t)
+  });
+  return handleResponse(res, 'Failed to fetch tasks');
+}
+
+export async function fetchOwnerTaskStats(hotelId?: number | string, token?: string): Promise<OwnerTaskStats> {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const query = hotelId ? `?hotel=${encodeURIComponent(String(hotelId))}` : '';
+  const res = await fetch(`${API_BASE_URL}/api/tasks/stats/${query}`, {
+    headers: authHeaders(t)
+  });
+  return handleResponse(res, 'Failed to fetch task statistics');
+}
+
+export async function fetchOwnerHotelsForTasks(token?: string) {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const res = await fetch(`${API_BASE_URL}/api/hotels/owner/hotels/?page_size=100`, {
+    headers: authHeaders(t)
+  });
+  return handleResponse(res, 'Failed to fetch owner hotels');
+}
+
+export async function createOwnerTask(payload: {
+  hotel?: number | null;
+  title: string;
+  description?: string;
+  category?: string;
+  priority?: string;
+  due_date?: string | null;
+}, token?: string): Promise<OwnerTask> {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const res = await fetch(`${API_BASE_URL}/api/tasks/`, {
+    method: 'POST',
+    headers: authHeaders(t),
+    body: JSON.stringify(payload)
+  });
+  return handleResponse(res, 'Failed to create task');
+}
+
+export async function updateOwnerTask(id: number | string, payload: Record<string, any>, token?: string): Promise<OwnerTask> {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const res = await fetch(`${API_BASE_URL}/api/tasks/${id}/`, {
+    method: 'PATCH',
+    headers: authHeaders(t),
+    body: JSON.stringify(payload)
+  });
+  return handleResponse(res, `Failed to update task ${id}`);
+}
+
+export async function deleteOwnerTask(id: number | string, token?: string) {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const res = await fetch(`${API_BASE_URL}/api/tasks/${id}/`, {
+    method: 'DELETE',
+    headers: authHeaders(t)
+  });
+  if (!res.ok) {
+    return handleResponse(res, `Failed to delete task ${id}`);
+  }
+  return { success: true };
+}
+
+export async function startOwnerTask(id: number | string, token?: string): Promise<OwnerTask> {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const res = await fetch(`${API_BASE_URL}/api/tasks/${id}/start/`, {
+    method: 'POST',
+    headers: authHeaders(t)
+  });
+  return handleResponse(res, `Failed to start task ${id}`);
+}
+
+export async function completeOwnerTask(id: number | string, token?: string): Promise<OwnerTask> {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const res = await fetch(`${API_BASE_URL}/api/tasks/${id}/complete/`, {
+    method: 'POST',
+    headers: authHeaders(t)
+  });
+  return handleResponse(res, `Failed to complete task ${id}`);
+}
+
+export async function verifyOwnerTask(id: number | string, token?: string): Promise<OwnerTask> {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const res = await fetch(`${API_BASE_URL}/api/tasks/${id}/verify/`, {
+    method: 'POST',
+    headers: authHeaders(t)
+  });
+  return handleResponse(res, `Failed to verify task ${id}`);
+}
+
+export async function rejectOwnerTask(id: number | string, reason: string = '', token?: string): Promise<OwnerTask> {
+  const t = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || '';
+  const res = await fetch(`${API_BASE_URL}/api/tasks/${id}/reject/`, {
+    method: 'POST',
+    headers: authHeaders(t),
+    body: JSON.stringify({ reason })
+  });
+  return handleResponse(res, `Failed to reject task verification ${id}`);
 }

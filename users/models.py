@@ -110,8 +110,11 @@ class User(AbstractUser):
 
 
 import os
+import logging
 from django.db.models.signals import pre_save, post_delete
 from django.dispatch import receiver
+
+_avatar_logger = logging.getLogger(__name__)
 
 @receiver(pre_save, sender=User)
 def auto_delete_old_avatar_on_change(sender, instance, **kwargs):
@@ -131,7 +134,7 @@ def auto_delete_old_avatar_on_change(sender, instance, **kwargs):
             if os.path.isfile(old_avatar.path):
                 os.remove(old_avatar.path)
         except Exception as e:
-            print(f"Error removing old avatar file: {e}")
+            _avatar_logger.warning(f"Failed removing previous avatar file for user {instance.id}: {type(e).__name__}")
 
 @receiver(post_delete, sender=User)
 def auto_delete_avatar_on_user_delete(sender, instance, **kwargs):
@@ -141,7 +144,7 @@ def auto_delete_avatar_on_user_delete(sender, instance, **kwargs):
             if os.path.isfile(instance.avatar.path):
                 os.remove(instance.avatar.path)
         except Exception as e:
-            print(f"Error deleting user avatar file: {e}")
+            _avatar_logger.warning(f"Failed deleting avatar file for user {instance.id}: {type(e).__name__}")
 
 
 class EmailOTP(models.Model):

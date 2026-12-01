@@ -222,7 +222,7 @@ PORTAL_DEFINITIONS = {
         "permitted_routes": [
             "/host/dashboard", "/host/hotels", "/host/hotels/:id", "/host/rooms",
             "/host/calendar", "/host/bookings", "/host/settlements",
-            "/host/payout-account", "/host/reviews"
+            "/host/payout-account", "/host/reviews", "/host/tasks"
         ],
         "permitted_actions": ["MANAGE_OWN_HOTELS", "MANAGE_ROOMS", "CHECKIN_CHECKOUT", "VIEW_EARNINGS"]
     }

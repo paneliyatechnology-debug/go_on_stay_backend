@@ -87,6 +87,7 @@ INSTALLED_APPS = [
     'coupons',
     'notifications',
     'staff',
+    'tasks',
 ]
 
 MIDDLEWARE = [
@@ -218,8 +219,13 @@ REST_FRAMEWORK = {
         'booking_create': '15/minute',
         'order_create': '15/minute',
         'coupon_apply': '20/minute',
+        'upload': '30/minute',
     }
 }
+if not DEBUG:
+    REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'] = (
+        'rest_framework.renderers.JSONRenderer',
+    )
 
 # SimpleJWT Settings
 SIMPLE_JWT = {
@@ -232,21 +238,40 @@ SIMPLE_JWT = {
     'USER_ID_CLAIM': 'user_id',
 }
 
-# CORS Configuration (TASK-19)
-CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5173",
-    "http://127.0.0.1:5174",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    r"^https?://(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2[0-9]|3[0-1])\.\d+\.\d+)(:\d+)?$",
-]
+# CORS & Public Origin Configuration (TASK-19)
+PUBLIC_APP_DOMAIN = os.getenv('PUBLIC_APP_DOMAIN', '').strip().rstrip('/')
+FRONTEND_BASE_URL = os.getenv('FRONTEND_BASE_URL', PUBLIC_APP_DOMAIN or 'https://goonstay.com').strip().rstrip('/')
+
+raw_cors_origins = [o.strip() for o in os.getenv('CORS_ALLOWED_ORIGINS', '').split(',') if o.strip()]
+if DEBUG:
+    CORS_ALLOWED_ORIGINS = raw_cors_origins + [
+        "http://localhost:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    CORS_ALLOWED_ORIGIN_REGEXES = [
+        r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        r"^https?://(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2[0-9]|3[0-1])\.\d+\.\d+)(:\d+)?$",
+    ]
+else:
+    CORS_ALLOWED_ORIGINS = raw_cors_origins
+    CORS_ALLOWED_ORIGIN_REGEXES = []
+
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_CREDENTIALS = True
+
+raw_csrf_origins = [o.strip() for o in os.getenv('CSRF_TRUSTED_ORIGINS', '').split(',') if o.strip()]
+if raw_csrf_origins:
+    CSRF_TRUSTED_ORIGINS = raw_csrf_origins
+elif PUBLIC_APP_DOMAIN:
+    CSRF_TRUSTED_ORIGINS = [PUBLIC_APP_DOMAIN]
+
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_SAMESITE = 'Lax'
 
 # Security Headers & Deployment Hardening (TASK-19 / P3-FINDING-06)
 if not DEBUG:
@@ -335,10 +360,17 @@ else:
 PAYMENT_HOLD_DURATION_MINUTES = int(os.getenv('PAYMENT_HOLD_DURATION_MINUTES', 15))
 
 # Cloudinary Direct Upload Configuration
-CLOUDINARY_CLOUD_NAME = os.getenv('CLOUDINARY_CLOUD_NAME', 'bzb1bndw')
-CLOUDINARY_API_KEY = os.getenv('CLOUDINARY_API_KEY', '894358896518227')
-CLOUDINARY_API_SECRET = os.getenv('CLOUDINARY_API_SECRET', '')
 CLOUDINARY_URL = os.getenv('CLOUDINARY_URL', '')
+_parsed_cld = None
+if CLOUDINARY_URL:
+    from urllib.parse import urlparse as _urlparse
+    _u = _urlparse(CLOUDINARY_URL.strip())
+    if _u.scheme == 'cloudinary':
+        _parsed_cld = _u
+
+CLOUDINARY_CLOUD_NAME = os.getenv('CLOUDINARY_CLOUD_NAME') or (_parsed_cld.hostname if _parsed_cld else '') or ''
+CLOUDINARY_API_KEY = os.getenv('CLOUDINARY_API_KEY') or (_parsed_cld.username if _parsed_cld else '') or ''
+CLOUDINARY_API_SECRET = os.getenv('CLOUDINARY_API_SECRET') or (_parsed_cld.password if _parsed_cld else '') or ''
 
 if CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET:
     try:
@@ -372,16 +404,27 @@ class SensitiveDataLogFilter(logging.Filter):
         'cvv', 'card', 'otp', 'access_token', 'refresh_token', 'api_key', 'pin'
     )
 
+    def _redact_str(self, text: str) -> str:
+        import re
+        return re.sub(
+            r'(?i)(password|secret|token|key|authorization|bearer|otp|access_token|refresh_token|api_key|pin)\s*[:=]\s*[\'\"]?([^\s,\'\"]+)',
+            r'\1=********',
+            text
+        )
+
     def filter(self, record):
         if isinstance(record.msg, str):
             msg_lower = record.msg.lower()
             if any(p in msg_lower for p in self.SENSITIVE_PATTERNS):
-                import re
-                record.msg = re.sub(
-                    r'(?i)(password|secret|token|key|authorization|bearer|otp|access_token|refresh_token|api_key|pin)\s*[:=]\s*[\'\"]?([^\s,\'\"]+)',
-                    r'\1=********',
-                    record.msg
-                )
+                record.msg = self._redact_str(record.msg)
+        if record.args and isinstance(record.args, tuple):
+            cleaned_args = []
+            for a in record.args:
+                if isinstance(a, str) and any(p in a.lower() for p in self.SENSITIVE_PATTERNS):
+                    cleaned_args.append(self._redact_str(a))
+                else:
+                    cleaned_args.append(a)
+            record.args = tuple(cleaned_args)
         return True
 
 LOGGING = {

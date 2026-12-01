@@ -6,7 +6,6 @@ from .models import (
 )
 from bookings.models import Booking
 from users.serializers import UserSerializer
-from core.url_helpers import to_browser_safe_url
 
 class PaymentSerializer(serializers.ModelSerializer):
     booking_id = serializers.CharField(source='booking.booking_id', read_only=True)
@@ -352,6 +351,13 @@ from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import get_user_model
 from hotels.models import Hotel
 from rooms.models import Room
+from core.url_helpers import (
+    RESOURCE_TICKET_ATTACHMENT,
+    RESOURCE_TICKET_MESSAGE_ATTACHMENT,
+    build_resource_url,
+    is_safe_public_url,
+)
+from staff.permissions import is_platform_admin
 from .validators import validate_support_attachment, sanitize_text_input
 
 User = get_user_model()
@@ -360,7 +366,7 @@ User = get_user_model()
 class TicketMessageSerializer(serializers.ModelSerializer):
     sender_name = serializers.CharField(source='sender.get_full_name', read_only=True)
     sender_role = serializers.CharField(source='sender.role', read_only=True)
-    sender_email = serializers.CharField(source='sender.email', read_only=True)
+    sender_email = serializers.SerializerMethodField()
 
     class Meta:
         model = TicketMessage
@@ -369,6 +375,15 @@ class TicketMessageSerializer(serializers.ModelSerializer):
             'message', 'attachment', 'attachment_url', 'created_at'
         ]
         read_only_fields = ['id', 'sender', 'created_at']
+
+    def get_sender_email(self, obj):
+        request = self.context.get('request')
+        req_user = getattr(request, 'user', None) if request else None
+        if req_user and req_user.is_authenticated:
+            role = str(getattr(req_user, 'role', '')).upper()
+            if is_platform_admin(req_user) or role in ['STAFF', 'SUPPORT_AGENT'] or obj.sender_id == req_user.id:
+                return obj.sender.email if obj.sender else None
+        return None
 
     def validate_message(self, value):
         if value:
@@ -379,6 +394,16 @@ class TicketMessageSerializer(serializers.ModelSerializer):
         if value:
             validate_support_attachment(value)
         return value
+
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        if instance.attachment:
+            opaque_url = build_resource_url(RESOURCE_TICKET_MESSAGE_ATTACHMENT, instance.id)
+            ret['attachment'] = opaque_url
+            ret['attachment_url'] = opaque_url
+        elif ret.get('attachment_url') and not is_safe_public_url(str(ret['attachment_url'])):
+            ret['attachment_url'] = build_resource_url(RESOURCE_TICKET_MESSAGE_ATTACHMENT, instance.id)
+        return ret
 
 
 class SupportTicketSerializer(serializers.ModelSerializer):
@@ -674,19 +699,30 @@ class SupportTicketSerializer(serializers.ModelSerializer):
             ret['booking_details'] = None
 
         if instance.assigned_agent:
+            request = self.context.get('request')
+            req_user = getattr(request, 'user', None) if request else None
+            show_agent_email = bool(
+                req_user and req_user.is_authenticated and (
+                    is_platform_admin(req_user) or
+                    str(getattr(req_user, 'role', '')).upper() in ['STAFF', 'SUPPORT_AGENT']
+                )
+            )
             ret['assigned_agent_details'] = {
                 'id': instance.assigned_agent.id,
                 'name': instance.assigned_agent.get_full_name() or instance.assigned_agent.username,
-                'email': instance.assigned_agent.email,
-                'role': instance.assigned_agent.role
+                'role': instance.assigned_agent.role,
+                **({'email': instance.assigned_agent.email} if show_agent_email else {})
             }
         else:
             ret['assigned_agent_details'] = None
 
-        # Build safe relative URL for attachment if present
-        request = self.context.get('request')
-        if instance.attachment and hasattr(instance.attachment, 'url'):
-            ret['attachment_url'] = to_browser_safe_url(instance.attachment.url, request)
+        # Use opaque authorized URL for attachments (never expose raw /media/ paths or internal origins)
+        if instance.attachment:
+            opaque_url = build_resource_url(RESOURCE_TICKET_ATTACHMENT, instance.id)
+            ret['attachment'] = opaque_url
+            ret['attachment_url'] = opaque_url
+        elif ret.get('attachment_url') and not is_safe_public_url(str(ret['attachment_url'])):
+            ret['attachment_url'] = build_resource_url(RESOURCE_TICKET_ATTACHMENT, instance.id)
 
         return ret
 

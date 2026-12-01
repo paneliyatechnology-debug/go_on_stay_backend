@@ -16,6 +16,7 @@ export * from './pages/support/SupportPages';
 export * from './pages/refunds/RefundsPages';
 export * from './pages/payouts/PayoutsPages';
 export * from './pages/verification/VerificationPages';
+export * from './pages/host/HostTasksPage';
 export * from './components/NotificationDropdown';
 export * from './services/notificationNavigation';
 export * from './routes/PortalRoutes';

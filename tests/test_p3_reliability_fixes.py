@@ -215,8 +215,8 @@ class P3ReliabilityAndObservabilityTests(TestCase):
     # 7. UPLOAD FILE VALIDATORS (P3-FINDING-08)
     def test_upload_image_validation(self):
         """Tests validate_upload_image enforces 5MB size limit and valid image formats."""
-        # Valid small image
-        valid_img = SimpleUploadedFile("photo.jpg", b"fake jpeg data", content_type="image/jpeg")
+        # Valid small image (genuine JPEG magic-byte header)
+        valid_img = SimpleUploadedFile("photo.jpg", b"\xff\xd8\xff\xe0fake jpeg data", content_type="image/jpeg")
         self.assertEqual(validate_upload_image(valid_img), valid_img)
 
         # Invalid extension

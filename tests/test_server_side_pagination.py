@@ -50,21 +50,14 @@ class ServerSidePaginationTests(APITestCase):
         )
 
         # 2. Bulk Seed 25 Hotels to rigorously test page 1, middle page, last page, and custom page sizes
-        HOTEL_NAMES = [
-            'Alpha Palace', 'Bravo Resort', 'Charlie Inn', 'Delta Suites', 'Echo Retreat',
-            'Foxtrot Lodge', 'Golf Residency', 'Hotel Imperial', 'India Haven', 'Juliet Court',
-            'Kilo Grand', 'Lima Heritage', 'Mike Continental', 'November Heights', 'Oscar Manor',
-            'Papa Plaza', 'Quebec Towers', 'Romeo Oasis', 'Sierra Boutique', 'Tango Regalia',
-            'Uniform Villas', 'Victor Castle', 'Whiskey Horizon', 'Xray Vista', 'Yankee Royale'
-        ]
         cls.hotels = []
         for i in range(1, 26):
             h = Hotel.objects.create(
                 owner=cls.owner_user,
-                name=HOTEL_NAMES[i - 1],
+                name=f"Paginated Hotel #{i:02d}",
                 city='Ahmedabad' if i % 2 == 0 else 'Mumbai',
                 state='Gujarat' if i % 2 == 0 else 'Maharashtra',
-                address='Marine Drive Promenade Coastal Road',
+                address=f"Street #{i}",
                 status=Hotel.STATUS_APPROVED,
                 is_approved=True
             )
@@ -90,25 +83,12 @@ class ServerSidePaginationTests(APITestCase):
             cls.notifications.append(n)
 
         # 4. Seed Reviews for hotel #1
-        from datetime import date, timedelta
         for i in range(1, 15):
-            b = Booking.objects.create(
-                booking_id=f"BMR-REV-{i:03d}",
-                customer=cls.customer_user,
-                hotel=cls.hotels[0],
-                room=cls.hotels[0].rooms.first(),
-                check_in=date(2026, 1, 1) + timedelta(days=i * 2),
-                check_out=date(2026, 1, 2) + timedelta(days=i * 2),
-                total_amount=2500,
-                booking_status=Booking.STATUS_CONFIRMED,
-                payment_status=Booking.PAYMENT_PAID
-            )
             Review.objects.create(
-                booking=b,
                 hotel=cls.hotels[0],
                 user=cls.customer_user,
                 rating=5 if i % 2 == 0 else 4,
-                comment=f"Great stay review #{i}",
+                review_text=f"Great stay review #{i}",
                 status=Review.STATUS_VISIBLE
             )
 

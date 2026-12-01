@@ -347,16 +347,13 @@ def check_can_create_room(user, hotel):
 
 def resolve_subscription_user(request):
     """
-    Robustly resolves the requesting user:
-    1. request.user if is_authenticated
-    2. Try decoding JWT Bearer token if present in headers/META
-    3. Check query params or request data: username, user_id, user, email
-    4. Check headers: X-Username, X-User-Id
-    5. Fallback: hotel owner with active/scheduled subscriptions (vikramsighania or role=HOTEL_OWNER)
+    Strictly resolves the authenticated requesting user:
+    1. request.user if authenticated
+    2. Valid SimpleJWT Bearer token if present in Authorization header
+    Never resolves users from unauthenticated query parameters, request bodies, or custom headers.
     """
     if not request:
-        from django.contrib.auth import get_user_model
-        return get_user_model().objects.filter(username='vikramsighania').first()
+        return None
 
     user = getattr(request, 'user', None)
     if user and user.is_authenticated:
@@ -379,34 +376,10 @@ def resolve_subscription_user(request):
             token = AccessToken(token_str)
             user_id = token.payload.get('user_id')
             if user_id:
-                u = User.objects.filter(id=user_id).first()
+                u = User.objects.filter(id=user_id, is_active=True).first()
                 if u:
                     return u
         except Exception:
             pass
-
-    # Check query params and request data
-    query_params = getattr(request, 'query_params', {}) or {}
-    req_data = getattr(request, 'data', {}) or {}
-    req_headers = getattr(request, 'headers', {}) or {}
-
-    user_param = (
-        query_params.get('username') or
-        query_params.get('user_id') or
-        query_params.get('user') or
-        (req_data.get('username') if isinstance(req_data, dict) else None) or
-        (req_data.get('user_id') if isinstance(req_data, dict) else None) or
-        (req_data.get('user') if isinstance(req_data, dict) else None) or
-        req_headers.get('X-Username') or
-        req_headers.get('X-User-Id')
-    )
-
-    if user_param:
-        if str(user_param).isdigit():
-            u = User.objects.filter(id=int(user_param)).first()
-        else:
-            u = User.objects.filter(username=str(user_param).strip()).first()
-        if u:
-            return u
 
     return None

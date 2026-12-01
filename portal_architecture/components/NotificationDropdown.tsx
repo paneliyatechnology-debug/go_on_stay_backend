@@ -88,7 +88,9 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({
     }
   };
 
-  const onItemClick = (item: NotificationItem) => {
+  const onItemClick = (e: React.MouseEvent, item: NotificationItem) => {
+    e.preventDefault();
+    e.stopPropagation();
     setIsOpen(false);
     handleNotificationClick({
       notification: item,
@@ -218,7 +220,14 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({
               notifications.map((item) => (
                 <div
                   key={item.id}
-                  onClick={() => onItemClick(item)}
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => onItemClick(e, item)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      onItemClick(e as any, item);
+                    }
+                  }}
                   className={`p-3.5 flex gap-3 cursor-pointer transition-colors ${
                     !item.is_read
                       ? isDark

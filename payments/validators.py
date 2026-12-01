@@ -51,7 +51,7 @@ def validate_support_attachment(file_obj):
     elif ext == '.pdf' and not is_pdf:
         raise serializers.ValidationError("File content does not match genuine PDF document format.")
 
-    # Defense-in-depth: Randomize filename with UUID to prevent exposure of client private filenames or paths
+    # Sanitize stored filename to opaque UUID so original private filenames are never exposed
     import uuid
     if hasattr(file_obj, 'name'):
         file_obj.name = f"{uuid.uuid4().hex}{ext}"

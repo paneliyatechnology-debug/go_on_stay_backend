@@ -259,13 +259,15 @@ class CloudinaryDirectUploadTestCase(TestCase):
         )
         self.assertEqual(local_rimg.get_image_display(), '/media/rooms/images/legacy_room.jpg')
 
-        # User with local avatar path
+        # User with local avatar path returns opaque authorized resource URL (no raw /media/ path or filename)
         self.customer.avatar = 'users/avatars/legacy_avatar.png'
         self.customer.save()
         self.client.force_authenticate(user=self.customer)
         res = self.client.get('/api/users/me/')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
-        self.assertIn('/media/users/avatars/legacy_avatar.png', res.data['avatar'])
+        self.assertTrue(res.data['avatar'].startswith('/api/resources/'))
+        self.assertNotIn('/media/users/avatars/', res.data['avatar'])
+        self.assertNotIn('legacy_avatar.png', res.data['avatar'])
 
     # =========================================================================
     # 4. ADDITIONAL EDGE CASES & CONFIG CHECKS

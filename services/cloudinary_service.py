@@ -31,11 +31,22 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB maximum upload size limit
 
 def get_cloudinary_config() -> Tuple[str, str, str]:
     """
-    Returns (cloud_name, api_key, api_secret) from Django settings or environment.
+    Returns (cloud_name, api_key, api_secret) from Django settings, environment variables,
+    or CLOUDINARY_URL (cloudinary://<api_key>:<api_secret>@<cloud_name>).
     """
-    cloud_name = getattr(settings, 'CLOUDINARY_CLOUD_NAME', '') or os.getenv('CLOUDINARY_CLOUD_NAME', 'bzb1bndw')
-    api_key = getattr(settings, 'CLOUDINARY_API_KEY', '') or os.getenv('CLOUDINARY_API_KEY', '894358896518227')
+    cloud_name = getattr(settings, 'CLOUDINARY_CLOUD_NAME', '') or os.getenv('CLOUDINARY_CLOUD_NAME', '')
+    api_key = getattr(settings, 'CLOUDINARY_API_KEY', '') or os.getenv('CLOUDINARY_API_KEY', '')
     api_secret = getattr(settings, 'CLOUDINARY_API_SECRET', '') or os.getenv('CLOUDINARY_API_SECRET', '')
+
+    raw_url = getattr(settings, 'CLOUDINARY_URL', '') or os.getenv('CLOUDINARY_URL', '')
+    if raw_url and (not api_secret or not cloud_name or not api_key):
+        from urllib.parse import urlparse
+        parsed = urlparse(raw_url.strip())
+        if parsed.scheme == 'cloudinary':
+            cloud_name = cloud_name or (parsed.hostname or '')
+            api_key = api_key or (parsed.username or '')
+            api_secret = api_secret or (parsed.password or '')
+
     return cloud_name, api_key, api_secret
 
 
